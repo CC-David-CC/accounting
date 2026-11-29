@@ -358,7 +358,7 @@ export function openSalesForm({ type = 'invoice', id = null, draft = null, onSav
     onRecurring: () => openRecurringFromTxn({ ...doc, lines: filledLines(doc.lines) }),
     more: [
       ...mobileExtras({ onPrint: () => printTxn({ ...doc, lines: filledLines(doc.lines) }), onRecurring: () => openRecurringFromTxn({ ...doc, lines: filledLines(doc.lines) }) }),
-      ...(type === 'invoice' || type === 'estimate' || type === 'salesReceipt' || type === 'creditMemo' ? [{ label: 'Email to customer', icon: 'mail', onClick: () => emailDoc({ ...doc, lines: filledLines(doc.lines) }) }, 'sep'] : []),
+      ...(!import.meta.env?.PROD && ['invoice','estimate','salesReceipt','creditMemo'].includes(type) ? [{ label: 'Email to customer', icon: 'mail', onClick: () => emailDoc({ ...doc, lines: filledLines(doc.lines) }) }, 'sep'] : []),
       ...txnMoreActions(existing, { reopen: (t) => openSalesForm({ type: t.type, id: t.id }), close: () => frame.requestClose() }),
     ],
   });
@@ -371,6 +371,7 @@ export function openSalesForm({ type = 'invoice', id = null, draft = null, onSav
  * sent from here.
  */
 export function emailDoc(t) {
+  if (import.meta.env?.PROD) return;
   const meta = TXN_TYPES[t.type];
   const company = store.settings.company?.name || '';
   const totals = store.salesTotals(t);

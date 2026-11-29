@@ -113,7 +113,7 @@ export function renderContact(main, route) {
   const addr = c.billAddr || {};
   const details = el('dl.keyval', {},
     c.company ? [el('dt', {}, 'Company'), el('dd', {}, c.company)] : null,
-    c.email ? [el('dt', {}, 'Email'), el('dd', {}, el('a', { href: `mailto:${c.email}` }, c.email))] : null,
+    c.email ? [el('dt', {}, 'Email'), el('dd', {}, import.meta.env?.PROD ? c.email : el('a', { href: `mailto:${c.email}` }, c.email))] : null,
     c.phone ? [el('dt', {}, 'Phone'), el('dd', {}, el('a', { href: `tel:${c.phone}` }, c.phone))] : null,
     c.mobile ? [el('dt', {}, 'Mobile'), el('dd', {}, c.mobile)] : null,
     c.website ? [el('dt', {}, 'Website'), el('dd', {}, c.website)] : null,

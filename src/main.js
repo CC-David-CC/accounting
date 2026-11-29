@@ -207,7 +207,7 @@ async function pull(force = false) {
   }
 }
 
-const channel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('bookkeeping') : null;
+const channel = !import.meta.env?.PROD && typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('bookkeeping') : null;
 
 // ------------------------------------------------------------------ boot
 
@@ -359,8 +359,18 @@ async function openBooks(kv, { offline = false } = {}) {
 
 // The installed app opens without a connection: the shell comes from the
 // service worker's cache and the books from IndexedDB.
-if (!import.meta.env.DEV && 'serviceWorker' in navigator) {
+if (!import.meta.env?.PROD && !import.meta.env.DEV && 'serviceWorker' in navigator) {
   window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {}));
 }
 
-boot();
+export function mountWorkspace(identity,change) {
+  user={username:identity.displayName,uuid:identity.owner};
+  applySettings();applyTheme(store.settings.theme || 'system');
+  shell=mountShell(root,{user,picture:null,onSignOut:()=>{}});
+  store.on(()=>{change();queueRefresh();});
+  document.addEventListener('company:changed',applySettings);
+  wireShortcuts();
+  startRouter(renderPage);
+  runRecurring(store);
+}
+if (!import.meta.env?.PROD) boot();

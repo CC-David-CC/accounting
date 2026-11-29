@@ -80,15 +80,15 @@ export function renderSettings(main, route) {
       section('Back up your books', 'A complete copy of your company in one JSON file.',
         el('div.row', { style: { flexWrap: 'wrap' } },
           el('button.btn', { type: 'button', onclick: () => download(JSON.stringify(exportBackup(store), null, 1), `books-backup-${today()}.json`, 'application/json') }, el('span', { html: icon('download', 16) }), 'Download backup'),
-          el('button.btn', { type: 'button', onclick: async () => {
+          !import.meta.env?.PROD && el('button.btn', { type: 'button', onclick: async () => {
             try {
               const path = `backups/books-backup-${today()}-${Date.now()}.json`;
               await sdk().fs.write(path, JSON.stringify(exportBackup(store)), { createMissingParents: true });
               toast('Backup saved to your Puter drive');
             } catch (e) { toastError(`Could not save: ${e.message || e}`); }
           } }, el('span', { html: icon('cloud', 16) }), 'Save backup to Puter'),
-          el('button.btn', { type: 'button', onclick: restore }, el('span', { html: icon('upload', 16) }), 'Restore from backup'))),
-      section('Sample company', 'Fill the books with nine months of a sample design studio, to explore every screen.',
+          !import.meta.env?.PROD && el('button.btn', { type: 'button', onclick: restore }, el('span', { html: icon('upload', 16) }), 'Restore from backup'))),
+      !import.meta.env?.PROD && section('Sample company', 'Fill the books with nine months of a sample design studio, to explore every screen.',
         el('button.btn', { type: 'button', onclick: async () => {
           const clashes = sampleConflicts(store);
           if (clashes.length) {
@@ -101,7 +101,7 @@ export function renderSettings(main, route) {
             toast('Sample company loaded');
           } catch (e) { toastError(e); }
         } }, 'Load sample data')),
-      section('Erase everything', 'Delete all accounts, contacts, transactions, and settings. Download a backup first.',
+      !import.meta.env?.PROD && section('Erase everything', 'Delete all accounts, contacts, transactions, and settings. Download a backup first.',
         el('button.btn.btn-danger', { type: 'button', onclick: async () => {
           const typed = await promptDialog({ title: 'Erase all data?', label: 'Type ERASE to confirm. This cannot be undone.', confirmLabel: 'Erase' });
           if (typed !== 'ERASE') { if (typed !== null) toast('Nothing was erased.'); return; }
@@ -117,7 +117,7 @@ export function renderSettings(main, route) {
           el('dt', {}, 'Transactions'), el('dd', {}, String(stats.txns)),
           el('dt', {}, 'Ledger postings'), el('dd', {}, String(stats.postings)),
           el('dt', {}, 'Ledger balance check'), el('dd', {}, stats.imbalance === 0 ? 'Debits equal credits' : `Out of balance by ${formatMoney(stats.imbalance)}`),
-          el('dt', {}, 'Storage'), el('dd', {}, 'Your own Puter account. ', el('a', { href: 'https://developer.puter.com', target: '_blank', rel: 'noopener' }, 'Powered by Puter')))));
+          el('dt', {}, 'Storage'), el('dd', {}, import.meta.env?.PROD ? 'My files' : 'Your own Puter account. ', !import.meta.env?.PROD && el('a', { href: 'https://developer.puter.com', target: '_blank', rel: 'noopener' }, 'Powered by Puter')))));
   }
 
   swap(main, el('div.page.settings', {},

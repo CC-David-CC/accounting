@@ -1,6 +1,7 @@
 /** Thin access to the Puter SDK, which index.html loads from js.puter.com. */
 
 export function sdk() {
+  if (import.meta.env?.PROD) return undefined;
   return typeof window !== 'undefined' ? window.puter : undefined;
 }
 
@@ -16,7 +17,7 @@ export async function whenReady(timeout = 15000) {
 
 /** Inside the Puter desktop the app is always signed in and must not offer sign-out. */
 export function isPuterApp() {
-  return sdk()?.env === 'app';
+  return import.meta.env?.PROD || sdk()?.env === 'app';
 }
 
 export async function currentUser() {

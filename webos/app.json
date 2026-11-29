@@ -1,0 +1,8 @@
+{
+  "id": "accounting",
+  "name": "Accounting",
+  "entry": "index.mjs",
+  "extension": ".accountingbook",
+  "schema": "accounting/1",
+  "scopedStorage": true
+}
