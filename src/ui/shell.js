@@ -10,7 +10,6 @@ import { applyTheme, currentTheme } from './theme.js';
 import { initials } from './format.js';
 import { mountSearch } from './search-box.js';
 import { store } from '../lib/store.js';
-import { isPuterApp } from '../lib/puter.js';
 import { reportMeta } from '../lib/reports.js';
 import { shortcutLabel } from './shortcuts.js';
 
@@ -65,7 +64,7 @@ export function openCreateMenu(anchor) {
   openPopover(anchor, content, { label: 'Create', className: 'create-pop' });
 }
 
-export function mountShell(root, { user, picture, onSignOut }) {
+export function mountShell(root, { user, picture }) {
   let collapsed = false;
   try { collapsed = localStorage.getItem(LS_PANEL) === 'collapsed'; } catch {}
   if (window.matchMedia('(max-width: 1100px)').matches) collapsed = true;
@@ -115,7 +114,6 @@ export function mountShell(root, { user, picture, onSignOut }) {
     search.focus();
   });
   search.onClose(() => app.classList.remove('search-open'));
-  const sync = el('span.sync-pill', { role: 'status', 'aria-live': 'polite' });
   const helpBtn = el('button.icon-btn.hide-mobile', { type: 'button', 'aria-label': 'Keyboard shortcuts', title: 'Keyboard shortcuts', html: icon('keyboard', 20) });
   helpBtn.addEventListener('click', () => document.dispatchEvent(new CustomEvent('shortcuts:help')));
   const settingsBtn = el('a.icon-btn.hide-mobile', { href: href('settings'), 'aria-label': 'Settings', title: 'Settings', html: icon('settings', 20) });
@@ -133,14 +131,13 @@ export function mountShell(root, { user, picture, onSignOut }) {
       'sep',
       { label: 'Company settings', icon: 'settings', onClick: () => navigate('settings') },
       { label: 'Keyboard shortcuts', icon: 'keyboard', onClick: () => document.dispatchEvent(new CustomEvent('shortcuts:help')) },
-      ...(isPuterApp() ? [] : ['sep', { label: 'Sign out', icon: 'logout', onClick: onSignOut }]),
     ], { align: 'end', label: 'Account' });
   });
   const topbar = el('header.topbar', {},
     menuBtn,
     el('div.topbar-company', {}, companyName),
     search.root,
-    el('div.topbar-actions', {}, sync, searchToggle, helpBtn, settingsBtn, userBtn));
+    el('div.topbar-actions', {}, searchToggle, helpBtn, settingsBtn, userBtn));
 
   // ------------------------------------------------------------- panel
   const panel = el('nav.panel', { id: 'section-panel', 'aria-label': 'Sections' });
@@ -186,10 +183,6 @@ export function mountShell(root, { user, picture, onSignOut }) {
       });
       nodes.push(el('div.panel-group', {}, btn, links));
     }
-    if (!import.meta.env?.PROD) nodes.push(el('div.panel-foot', {},
-      'Your books are stored in your own ',
-      el('a', { href: 'https://developer.puter.com', target: '_blank', rel: 'noopener' }, 'Puter'),
-      ' account. Powered by Puter.'));
     swap(panel, ...nodes);
     panel.scrollTop = scroll;
   }
@@ -235,16 +228,6 @@ export function mountShell(root, { user, picture, onSignOut }) {
     renderPanel();
   }
 
-  function setSync({ status, pending }) {
-    sync.dataset.state = status;
-    const text = status === 'saving' ? 'Saving' : status === 'offline' ? `Offline${pending ? `, ${pending} unsaved` : ''}` : status === 'error' ? 'Not saved' : store.readOnly ? 'Read only' : 'Saved';
-    const ico = status === 'offline' || status === 'error' ? 'offline' : status === 'saving' ? 'refresh' : 'cloud';
-    sync.replaceChildren(el('span', { html: icon(ico, 15) }), el('span.sync-text', {}, text));
-    sync.title = status === 'error' ? 'Changes could not be saved to your Puter account. They are kept on this device and will be retried.' : text;
-  }
-  if (import.meta.env?.PROD) sync.hidden=true;
-  else setSync({ status: 'idle', pending: 0 });
-
   function setTheme(mode) {
     applyTheme(mode);
     if (!store.readOnly) store.saveSettings({ theme: mode });
@@ -258,7 +241,6 @@ export function mountShell(root, { user, picture, onSignOut }) {
   return {
     main,
     highlight,
-    setSync,
     togglePanel,
     closeMobilePanel() {
       if (window.matchMedia('(max-width: 1100px)').matches) {

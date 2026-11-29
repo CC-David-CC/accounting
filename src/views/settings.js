@@ -7,7 +7,6 @@ import { confirmDialog, promptDialog } from '../ui/dialog.js';
 import { applyTheme, currentTheme } from '../ui/theme.js';
 import { pageHead, tabs, viewState, pageDraft, clearDraft } from './page.js';
 import { store } from '../lib/store.js';
-import { sdk } from '../lib/puter.js';
 import { exportBackup, restoreBackup, validateBackup, eraseAll } from '../lib/backup.js';
 import { loadSample, sampleConflicts } from '../lib/sample.js';
 import { monthName, today, formatDate } from '../lib/dates.js';
@@ -77,16 +76,9 @@ export function renderSettings(main, route) {
   } else {
     const stats = store.stats();
     body = el('div.stack', {},
-      section('Back up your books', 'A complete copy of your company in one JSON file.',
+      section('Back up your books', 'Download a JSON copy of ledger data. Save the WebOS project in My files to keep transaction attachments.',
         el('div.row', { style: { flexWrap: 'wrap' } },
           el('button.btn', { type: 'button', onclick: () => download(JSON.stringify(exportBackup(store), null, 1), `books-backup-${today()}.json`, 'application/json') }, el('span', { html: icon('download', 16) }), 'Download backup'),
-          !import.meta.env?.PROD && el('button.btn', { type: 'button', onclick: async () => {
-            try {
-              const path = `backups/books-backup-${today()}-${Date.now()}.json`;
-              await sdk().fs.write(path, JSON.stringify(exportBackup(store)), { createMissingParents: true });
-              toast('Backup saved to your Puter drive');
-            } catch (e) { toastError(`Could not save: ${e.message || e}`); }
-          } }, el('span', { html: icon('cloud', 16) }), 'Save backup to Puter'),
           !import.meta.env?.PROD && el('button.btn', { type: 'button', onclick: restore }, el('span', { html: icon('upload', 16) }), 'Restore from backup'))),
       !import.meta.env?.PROD && section('Sample company', 'Fill the books with nine months of a sample design studio, to explore every screen.',
         el('button.btn', { type: 'button', onclick: async () => {
@@ -117,7 +109,7 @@ export function renderSettings(main, route) {
           el('dt', {}, 'Transactions'), el('dd', {}, String(stats.txns)),
           el('dt', {}, 'Ledger postings'), el('dd', {}, String(stats.postings)),
           el('dt', {}, 'Ledger balance check'), el('dd', {}, stats.imbalance === 0 ? 'Debits equal credits' : `Out of balance by ${formatMoney(stats.imbalance)}`),
-          el('dt', {}, 'Storage'), el('dd', {}, import.meta.env?.PROD ? 'My files' : 'Your own Puter account. ', !import.meta.env?.PROD && el('a', { href: 'https://developer.puter.com', target: '_blank', rel: 'noopener' }, 'Powered by Puter')))));
+          el('dt', {}, 'Storage'), el('dd', {}, 'WebOS My files'))));
   }
 
   swap(main, el('div.page.settings', {},

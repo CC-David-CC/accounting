@@ -7,9 +7,7 @@ import { toast, toastError } from '../ui/toast.js';
 import { store } from '../lib/store.js';
 import { ACCOUNT_TYPES } from '../lib/accounts.js';
 import { formatMoney, parseQty } from '../lib/money.js';
-import { sdk } from '../lib/puter.js';
 import {documents} from '../lib/workspace.js';
-const transactionFiles=()=>import.meta.env?.PROD ? documents : sdk().fs;
 import { openContactForm, quickContact } from './contact.js';
 import { openItemForm } from './item.js';
 import { openAccountForm } from './account.js';
@@ -208,7 +206,7 @@ export function filledLines(lines, isBlank) {
 // ------------------------------------------------------------ attachments
 
 /**
- * Files attached to a transaction live in the user's Puter drive, under
+ * Attachments are stored in the open WebOS project, under
  * attachments/<transaction id>/, never in the key-value store. The record
  * only keeps their names and paths.
  */
@@ -224,9 +222,9 @@ export function attachmentsBlock(doc, onChange) {
       const open = el('button.link-btn', { type: 'button' }, a.name);
       open.addEventListener('click', async () => {
         try {
-          const blob = await transactionFiles().read(a.path);
+          const blob = await documents.read(a.path);
           const url = URL.createObjectURL(blob.type ? blob : new Blob([blob], { type: a.type || 'application/octet-stream' }));
-          if (import.meta.env?.PROD && !/^(image\/(png|jpeg|webp|gif)|application\/pdf|text\/plain)$/.test(blob.type)) {
+          if (!/^(image\/(png|jpeg|webp|gif)|application\/pdf|text\/plain)$/.test(blob.type)) {
             const link=document.createElement('a');link.href=url;link.download=a.name;link.click();
           } else window.open(url, '_blank', 'noopener');
           setTimeout(() => URL.revokeObjectURL(url), 60000);
@@ -254,7 +252,7 @@ export function attachmentsBlock(doc, onChange) {
       for (const f of files) {
         if (f.size > 25 * 1024 * 1024) { toast(`${f.name} is larger than 25 MB and was skipped.`); continue; }
         const safe = f.name.replace(/[\\/:*?"<>|]/g, '_');
-        const item = await transactionFiles().write(`attachments/${doc.id}/${safe}`, f, { createMissingParents: true, dedupeName: true });
+        const item = await documents.write(`attachments/${doc.id}/${safe}`, f, { createMissingParents: true, dedupeName: true });
         doc.attachments = [...(doc.attachments || []), { name: item?.name || safe, path: item?.path || `attachments/${doc.id}/${safe}`, size: f.size, type: f.type }];
       }
       status.textContent = 'Uploaded';
@@ -270,7 +268,7 @@ export function attachmentsBlock(doc, onChange) {
   const node = el('div.attachments', {}, el('div.field-label', {}, 'Attachments'), list, el('div.row', {}, addBtn, status), input);
   /** Call after the transaction is saved: removes the files taken off it. */
   node.commit = () => {
-    for (const path of removed.splice(0)) transactionFiles().delete(path).catch(() => {});
+    for (const path of removed.splice(0)) documents.delete(path).catch(() => {});
   };
   return node;
 }
