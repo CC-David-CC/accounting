@@ -1,0 +1,3 @@
+BEGIN;
+GRANT EXECUTE ON FUNCTION webos_accounting.undo_statement(text[],text,text,text,text,uuid) TO :"files_role";
+COMMIT;
