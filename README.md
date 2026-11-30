@@ -6,6 +6,8 @@ Use **Location books** to maintain separate charts, journals, reconciliations an
 
 Save an editable `.accountingbook` project in **My files**. Reopen it from Files to keep working with the ledger and its transaction attachments. Signed-in books belong to the WebOS workspace. Anon books are temporary within the guest session.
 
+In the ksu.codes test-account preview, the landlord can route accepted rent charges and receipts from a Property Management file into a selected Accounting location. A fresh sign-in can reopen the saved trial balance. [Rental workflow and qualification](WEBOS.md#live-rent-posting-preview)
+
 With Node 24.22.3, run `npm ci`, `npm test -- --maxWorkers=2`, and `npm run build`. The JavaScript editor is packaged for the WebOS Desktop document host. [Integration and review notes](WEBOS.md)
 
 [Original HeyPuter source revision](https://github.com/HeyPuter/everything/tree/4942b165249ac1bec4109063cee242824877309e/src/accounting) · [MIT license](LICENSE) · [Third-party notices](public/legal)
