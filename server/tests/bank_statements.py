@@ -6,6 +6,7 @@ import sys
 import time
 from contextlib import contextmanager
 from copy import deepcopy
+from pathlib import Path
 from uuid import uuid4
 
 import psycopg
@@ -44,12 +45,17 @@ def run(database):
         collections = {k: [] for k in sql("SELECT webos_accounting.collections()").fetchone()[0]}
         collections["accounts"] = [{"id": k, "type": t} for k,t in [
             ("checking","bank"),("savings","bank"),("card","creditCard"),("meals","expense")]]
+        corpus = json.loads(Path(__file__).with_name("statement-postings.json").read_text())
+        collections["accounts"].extend({"id":v,"role":k,"type":"income"} for k,v in corpus["roles"].items())
+        collections["accounts"].append({"id":"income-saved","type":"income"})
+        collections["items"] = corpus["items"]
+        collections["taxRates"] = corpus["taxRates"]
         txns = [
             {"id":"a","type":"deposit","date":"2027-05-04","accountId":"checking","lines":[{"accountId":"meals","amount":10000}]},
             {"id":"b","type":"expense","date":"2027-05-05","accountId":"checking","lines":[{"accountId":"meals","amount":2000}]},
             {"id":"c","type":"transfer","date":"2027-06-02","fromId":"checking","toId":"savings","amount":1500},
             {"id":"d","type":"expense","date":"2027-05-10","accountId":"card","lines":[{"accountId":"meals","amount":1799}]}]
-        collections["txns"] = txns
+        collections["txns"] = txns + [row["transaction"] for row in corpus["cases"]]
         def statement(key, account, day, opening, ending, amounts):
             return {"id":key, "accountId":account, "statementDate":day, "endingBalance":ending,
                     "beginningBalance":opening, "status":"done", "amounts":dict(amounts), "clearedIds":list(dict(amounts)),
@@ -79,6 +85,25 @@ def run(database):
             initial = save(doc)
             sql("SELECT webos_accounting.bind_book(%s,%s,%s)",(team,path,revision(initial)))
             collections["recons"] = records
+            closing_failures = []
+            def wrong_close(label, edit):
+                candidate = deepcopy(doc)
+                edit(candidate["backup"]["collections"])
+                try:
+                    with db.transaction():
+                        save(candidate, initial)
+                except psycopg.Error as exc:
+                    assert exc.sqlstate == "22023", (label,str(exc))
+                else:
+                    raise AssertionError(label)
+                closing_failures.append(label)
+            wrong_close("balanced total with wrong per-entry amounts",
+                        lambda c:c["recons"][0]["amounts"].update(a=9999,b=-1999))
+            wrong_close("clearing a later transaction",lambda c:c["txns"][1].update(date="2027-06-01"))
+            wrong_close("clearing a voided transaction",lambda c:c["txns"][1].update(voided=True))
+            wrong_close("clearing an absent transaction",lambda c:c["txns"].pop(0))
+            wrong_close("transaction belongs to another account",lambda c:c["txns"][0].update(accountId="savings"))
+            wrong_close("clearing a nonposting estimate",lambda c:c["txns"][1].update(type="estimate"))
             saved = save(doc, initial)
             assert saved[1] == 2
             actual = json.loads(sql("SELECT webos_accounting.open_native(%s,%s,%s)",(path,*saved[:2])).fetchone()[0])
@@ -124,6 +149,12 @@ def run(database):
                                ("webos_accounting."+table,)).fetchone()[0]
         identity = sql("""SELECT s.snapshot,b.book FROM webos_accounting.snapshot s JOIN webos_accounting.book b USING(snapshot)
                          WHERE s.item=%s AND s.ordinal=%s""", saved[:2]).fetchone()
+        for case in corpus["cases"]:
+            effects = dict(sql("""SELECT id,amount FROM webos_accounting.record a
+                CROSS JOIN LATERAL (SELECT webos_accounting.statement_movement(a.book,%s,a.id) AS amount) q
+                WHERE book=%s AND collection='accounts' AND amount<>0""",
+                (case["transaction"]["id"],identity[1])).fetchall())
+            assert effects == case["expected"], (case["transaction"]["type"],effects,case["expected"])
         count = sql("""SELECT (SELECT count(*) FROM webos_accounting.bank_statement WHERE book=%s),
              (SELECT count(*) FROM webos_accounting.statement_selection WHERE book=%s),
              (SELECT count(*) FROM webos_accounting.statement_amount WHERE book=%s)""", (identity[1],)*3).fetchone()
@@ -131,25 +162,27 @@ def run(database):
         assert not sql("""SELECT EXISTS(SELECT FROM webos_accounting.record WHERE book=%s AND collection='recons'
                        AND (fields ? 'clearedIds' OR jsonb_typeof(fields->'amounts')='object'))""",(identity[1],)).fetchone()[0]
         protected = []
-        def forbidden_change(name, edit):
+        def forbidden_change(name, edit, state="WF409"):
             altered = deepcopy(doc)
             edit(altered["backup"])
             try:
                 with signed():
                     save(altered, saved)
             except psycopg.Error as exc:
-                assert exc.sqlstate == "WF409", (name,str(exc))
+                assert exc.sqlstate == state, (name,str(exc))
             else:
                 raise AssertionError(name)
             protected.append(name)
         forbidden_change("remove latest via ordinary Save", lambda b:b["collections"]["recons"].pop(3))
         forbidden_change("exchange two frozen amounts with the same total",
-                         lambda b:b["collections"]["recons"][0]["amounts"].update(a=9900,b=-1900))
+                         lambda b:b["collections"]["recons"][0]["amounts"].update(a=9900,b=-1900),"22023")
         forbidden_change("change completion timestamp", lambda b:b["collections"]["recons"][0].update(finishedAt=5))
-        forbidden_change("change a settled transaction", lambda b:b["collections"]["txns"][0]["lines"][0].update(amount=5000))
-        forbidden_change("delete a settled transaction", lambda b:b["collections"]["txns"].pop(1))
+        forbidden_change("change a settled transaction", lambda b:b["collections"]["txns"][0]["lines"][0].update(amount=5000),"22023")
+        forbidden_change("delete a settled transaction", lambda b:b["collections"]["txns"].pop(1),"22023")
         forbidden_change("change book currency", lambda b:b["settings"].update(currency="JPY"))
 
+        denial("new statement inserted before an accepted close",
+               lambda r:r.append(statement("backdated","checking","2027-04-30",0,0,[])))
         key = uuid4()
         reason = "Selected the June transfer before receiving the bank statement"
         def undo(statement="checking-june", expected=None, request=key, note=reason):
@@ -186,7 +219,7 @@ def run(database):
                        JOIN webos_accounting.snapshot s ON s.snapshot=u.result WHERE u.request=%s""",(key,)).fetchall()
         assert audit == [(subject,reason,"checking-june",3)]
         db.rollback()
-        print(json.dumps({"historicalEditionsMatched":books[0],"signedNativeRoundTrip":True,"statementHeaders":count[0],
+        print(json.dumps({"historicalEditionsMatched":books[0],"invalidNewClearings":closing_failures,"sourceDocumentCases":len(corpus["cases"]),"signedNativeRoundTrip":True,"statementHeaders":count[0],
                "orderedSelections":count[1],"frozenAmounts":count[2],"rejected":rejected,
                "revisionUnchangedAfterFailures":True,"protectedTransitions":protected,"undo":{
                "acceptedRevision":3,"idempotentRetry":True,"auditRows":len(audit),"otherTransactionsAndStatementsPreserved":True},

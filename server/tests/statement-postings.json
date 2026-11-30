@@ -1,0 +1,390 @@
+{
+  "roles": {
+    "sales": "sales",
+    "ar": "ar",
+    "ap": "ap",
+    "salesTax": "salesTax",
+    "discounts": "discounts",
+    "undeposited": "undeposited",
+    "uncategorizedExpense": "uncategorizedExpense",
+    "uncategorizedIncome": "uncategorizedIncome",
+    "uncategorizedAsset": "uncategorizedAsset"
+  },
+  "items": [
+    {
+      "id": "honey",
+      "incomeAccountId": "savings",
+      "expenseAccountId": "meals"
+    }
+  ],
+  "taxRates": [
+    {
+      "id": "ten",
+      "rate": 1000
+    }
+  ],
+  "cases": [
+    {
+      "transaction": {
+        "id": "matrix1",
+        "type": "invoice",
+        "date": "2027-04-30",
+        "lines": [
+          {
+            "itemId": "honey",
+            "itemAccount": {
+              "itemId": "honey",
+              "accountId": "income-saved"
+            },
+            "qty": 1.5,
+            "rate": 101,
+            "taxable": true
+          },
+          {
+            "amount": 52
+          },
+          {
+            "kind": "note",
+            "amount": 1000
+          }
+        ],
+        "discountType": "pct",
+        "discountValue": 1000,
+        "taxRateId": "ten",
+        "taxRateBp": 1000
+      },
+      "expected": {
+        "ar": 198,
+        "income-saved": -152,
+        "sales": -52,
+        "discounts": 20,
+        "salesTax": -14
+      }
+    },
+    {
+      "transaction": {
+        "id": "matrix2",
+        "type": "salesReceipt",
+        "date": "2027-04-30",
+        "depositToId": "checking",
+        "lines": [
+          {
+            "itemId": "honey",
+            "amount": 50
+          },
+          {
+            "accountId": "checking",
+            "amount": 40
+          }
+        ]
+      },
+      "expected": {
+        "checking": 50,
+        "savings": -50
+      }
+    },
+    {
+      "transaction": {
+        "id": "matrix3",
+        "type": "creditMemo",
+        "date": "2027-04-30",
+        "lines": [
+          {
+            "accountId": "income-saved",
+            "amount": 99
+          }
+        ],
+        "discountType": "amt",
+        "discountValue": 10,
+        "taxOverride": 4
+      },
+      "expected": {
+        "ar": -93,
+        "income-saved": 99,
+        "discounts": -10,
+        "salesTax": 4
+      }
+    },
+    {
+      "transaction": {
+        "id": "matrix4",
+        "type": "refundReceipt",
+        "date": "2027-04-30",
+        "accountId": "checking",
+        "lines": [
+          {
+            "amount": 100,
+            "taxable": true
+          }
+        ],
+        "taxRateId": "ten"
+      },
+      "expected": {
+        "checking": -110,
+        "sales": 100,
+        "salesTax": 10
+      }
+    },
+    {
+      "transaction": {
+        "id": "matrix5",
+        "type": "payment",
+        "date": "2027-04-30",
+        "amount": 35
+      },
+      "expected": {
+        "undeposited": 35,
+        "ar": -35
+      }
+    },
+    {
+      "transaction": {
+        "id": "matrix6",
+        "type": "expense",
+        "date": "2027-04-30",
+        "accountId": "checking",
+        "lines": [
+          {
+            "itemId": "honey",
+            "qty": "1.5",
+            "rate": "60"
+          }
+        ]
+      },
+      "expected": {
+        "checking": -90,
+        "meals": 90
+      }
+    },
+    {
+      "transaction": {
+        "id": "matrix7",
+        "type": "check",
+        "date": "2027-04-30",
+        "accountId": "checking",
+        "lines": [
+          {
+            "accountId": "savings",
+            "amount": 100
+          },
+          {
+            "qty": -0.5,
+            "rate": 25
+          }
+        ]
+      },
+      "expected": {
+        "checking": -87,
+        "savings": 100,
+        "uncategorizedExpense": -13
+      }
+    },
+    {
+      "transaction": {
+        "id": "matrix8",
+        "type": "ccCredit",
+        "date": "2027-04-30",
+        "accountId": "card",
+        "lines": [
+          {
+            "accountId": "meals",
+            "amount": 60
+          }
+        ]
+      },
+      "expected": {
+        "card": 60,
+        "meals": -60
+      }
+    },
+    {
+      "transaction": {
+        "id": "matrix9",
+        "type": "bill",
+        "date": "2027-04-30",
+        "lines": [
+          {
+            "accountId": "savings",
+            "amount": 100
+          }
+        ]
+      },
+      "expected": {
+        "ap": -100,
+        "savings": 100
+      }
+    },
+    {
+      "transaction": {
+        "id": "matrix10",
+        "type": "vendorCredit",
+        "date": "2027-04-30",
+        "lines": [
+          {
+            "itemId": "honey",
+            "itemAccount": {
+              "itemId": "old",
+              "accountId": "savings"
+            },
+            "amount": 80
+          }
+        ]
+      },
+      "expected": {
+        "ap": 80,
+        "meals": -80
+      }
+    },
+    {
+      "transaction": {
+        "id": "matrix11",
+        "type": "billPayment",
+        "date": "2027-04-30",
+        "accountId": "checking",
+        "amount": 42
+      },
+      "expected": {
+        "ap": 42,
+        "checking": -42
+      }
+    },
+    {
+      "transaction": {
+        "id": "matrix12",
+        "type": "deposit",
+        "date": "2027-04-30",
+        "accountId": "checking",
+        "cashBack": 20,
+        "cashBackAccountId": "savings",
+        "lines": [
+          {
+            "paymentId": "P1",
+            "amount": 90
+          },
+          {
+            "accountId": "sales",
+            "amount": 40
+          }
+        ]
+      },
+      "expected": {
+        "checking": 110,
+        "undeposited": -90,
+        "sales": -40,
+        "savings": 20
+      }
+    },
+    {
+      "transaction": {
+        "id": "matrix13",
+        "type": "transfer",
+        "date": "2027-04-30",
+        "fromId": "checking",
+        "toId": "savings",
+        "amount": 99
+      },
+      "expected": {
+        "checking": -99,
+        "savings": 99
+      }
+    },
+    {
+      "transaction": {
+        "id": "matrix14",
+        "type": "ccPayment",
+        "date": "2027-04-30",
+        "bankAccountId": "checking",
+        "ccAccountId": "card",
+        "amount": 75
+      },
+      "expected": {
+        "checking": -75,
+        "card": 75
+      }
+    },
+    {
+      "transaction": {
+        "id": "matrix15",
+        "type": "journal",
+        "date": "2027-04-30",
+        "lines": [
+          {
+            "accountId": "checking",
+            "credit": 50
+          },
+          {
+            "accountId": "checking",
+            "debit": 25
+          },
+          {
+            "accountId": "savings",
+            "debit": 25
+          }
+        ]
+      },
+      "expected": {
+        "checking": -25,
+        "savings": 25
+      }
+    },
+    {
+      "transaction": {
+        "id": "matrix16",
+        "type": "estimate",
+        "date": "2027-04-30",
+        "lines": [
+          {
+            "accountId": "checking",
+            "amount": 99
+          }
+        ]
+      },
+      "expected": {}
+    },
+    {
+      "transaction": {
+        "id": "matrix17",
+        "type": "purchaseOrder",
+        "date": "2027-04-30",
+        "lines": [
+          {
+            "accountId": "savings",
+            "amount": 99
+          }
+        ]
+      },
+      "expected": {}
+    },
+    {
+      "transaction": {
+        "id": "matrix18",
+        "type": "transfer",
+        "date": "2027-04-30",
+        "fromId": "checking",
+        "toId": "savings",
+        "amount": 99,
+        "voided": true
+      },
+      "expected": {}
+    },
+    {
+      "transaction": {
+        "id": "matrix19",
+        "type": "check",
+        "date": "2027-04-30",
+        "accountId": "checking",
+        "lines": [
+          {
+            "accountId": "meals",
+            "qty": "0.284999999",
+            "rate": 100
+          }
+        ]
+      },
+      "expected": {
+        "checking": -28,
+        "meals": 28
+      }
+    }
+  ]
+}

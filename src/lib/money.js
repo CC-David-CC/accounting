@@ -105,15 +105,30 @@ export function centsToInput(cents) {
   return `${sign}${Math.floor(abs / 100)}.${String(abs % 100).padStart(2, '0')}`;
 }
 
-/** qty x rate, where rate is in cents (may be fractional) and qty a float. */
+/** Decompose a finite decimal into an integer coefficient times ten to a power. */
+function decimalParts(value) {
+  const literal = String(value).trim();
+  const decimal = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(literal) ? literal : String(Number(value));
+  const [mantissa, exponent = '0'] = decimal.toLowerCase().split('e');
+  const [whole, fraction = ''] = mantissa.split('.');
+  return {coefficient: BigInt(whole + fraction), power: Number(exponent) - fraction.length};
+}
+
+/** Multiply a quantity and a cents rate, rounding each extended line half away from zero. */
 export function lineAmount(qty, rateCents) {
   const q = Number(qty);
   const r = Number(rateCents);
-  if (!Number.isFinite(q) || !Number.isFinite(r)) return 0;
-  // Half a cent rounds away from zero, as toCents does. The nudge absorbs
-  // float error such as 0.285 x 100 = 28.499999999999996.
-  const x = q * r;
-  return Math.sign(x) * Math.round(Math.abs(x) + 1e-6) || 0;
+  if (!Number.isFinite(q) || !Number.isFinite(r) || !q || !r) return 0;
+  if (Number.isSafeInteger(qty) && Number.isSafeInteger(rateCents)) return q * r;
+  const left = decimalParts(qty);
+  const right = decimalParts(rateCents);
+  const product = left.coefficient * right.coefficient;
+  const power = left.power + right.power;
+  if (power >= 0) return Number(product * 10n ** BigInt(power));
+  const divisor = 10n ** BigInt(-power);
+  const magnitude = product < 0n ? -product : product;
+  const units = (magnitude + divisor / 2n) / divisor;
+  return Number(product < 0n ? -units : units);
 }
 
 /** Sum an array of cents (or of objects via a getter). */

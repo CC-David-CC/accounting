@@ -55,6 +55,13 @@ describe('helpers', () => {
     expect(lineAmount(3, 1999)).toBe(5997);
     expect(lineAmount(1.5, 10000)).toBe(15000);
   });
+  it('rounds the represented decimal to the nearest whole cent', () => {
+    expect(lineAmount(0.285, 100)).toBe(29);
+    expect(lineAmount(-0.285, 100)).toBe(-29);
+    expect(lineAmount('0.284999999', 100)).toBe(28);
+    expect(lineAmount('2.84999999e-1', -100)).toBe(-28);
+    expect(lineAmount('0.2849999999999999999', 100)).toBe(28);
+  });
   it('formats and round-trips inputs', () => {
     expect(formatMoney(123450, { currency: 'USD', locale: 'en-US' })).toBe('$1,234.50');
     expect(formatMoney(-500, { currency: 'USD', locale: 'en-US' })).toBe('-$5.00');
