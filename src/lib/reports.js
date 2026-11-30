@@ -823,7 +823,7 @@ export function journalReport(store, { from, to, basis = 'accrual' } = {}) {
       const debit = p.amount > 0 ? p.amount : null;
       const credit = p.amount < 0 ? -p.amount : null;
       d += debit || 0; c += credit || 0;
-      rows.push({ kind: 'row', depth: 0, label: '', txnId: t.id, values: [first ? t.date : null, first ? typeLabel(t.type) : '', first ? t.num || '' : '', store.contactName(p.contactId || t.contactId), p.memo || '', store.accountName(p.accountId), debit, credit] });
+      rows.push({ kind: 'row', depth: 0, label: '', txnId: t.id, values: [first ? t.date : null, first ? typeLabel(t.type) : '', first ? t.num || '' : '', store.contactName(p.contactId || t.contactId), p.memo || (first ? t.memo : '') || '', store.accountName(p.accountId), debit, credit] });
       first = false;
     }
     rows.push({ kind: 'subtotal', depth: 0, label: '', values: [null, null, null, null, null, null, d, c] });

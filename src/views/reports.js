@@ -221,7 +221,7 @@ function reportSheet(report, st, rerender, { from, to }) {
     note,
     report.rows.length ? [el('div.report-scroll', {}, table), more] : emptyState({ iconName: 'reports', title: 'Nothing to report', text: 'There are no transactions for these settings.' }),
     report.notes?.length ? el('footer.report-notes', {}, report.notes.map((n) => el('p', {}, n))) : null,
-    el('footer.report-foot', {}, `${report.basis === 'cash' ? 'Cash' : 'Accrual'} basis · ${new Date().toLocaleString()}`));
+    el('footer.report-foot', {}, `${report.basis === 'cash' ? 'Cash' : 'Accrual'} basis · ${new Date().toLocaleString(undefined, {timeZone: store.settings.timeZone ?? undefined})}`));
 }
 
 /** Clicking an amount shows the transactions behind it. */

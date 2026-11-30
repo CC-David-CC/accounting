@@ -6,6 +6,7 @@ import {documentWorkspace, useDocumentWorkspace} from '../src/lib/workspace.js';
 import {bookProfile, projectBooks} from '../src/lib/locations.js';
 import {validateReconciliations} from '../src/lib/reconcile.js';
 import {bookTools} from '../src/ui/books.js';
+import {isISODate} from '../src/lib/dates.js';
 
 function inspect(backup){
   validateBackup(backup);
@@ -19,8 +20,12 @@ function inspect(backup){
     }
   }
   for(const t of c.txns){
+    if (!isISODate(t.date)) throw Error('Invalid transaction date.');
     if(t.type==='journal'&&!t.voided){
-      if(validateTxn(t).length||t.lines.some(l=>!records.has('a:'+l.accountId)))throw Error('Invalid journal posting.');
+      if (validateTxn(t).length || t.lines.some((line) => !records.has('a:' + line.accountId)
+        || ![line.debit ?? 0, line.credit ?? 0].every((amount) => Number.isSafeInteger(amount) && amount >= 0))) {
+        throw Error('Invalid journal posting.');
+      }
     }
     for(const a of t.attachments||[]){
       if(!a?.name||/[\\/]/.test(a.name)||['.','..'].includes(a.name)||a.path!=='attachments/'+t.id+'/'+a.name)throw Error('Invalid journal attachment.');
