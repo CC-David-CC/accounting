@@ -1,0 +1,3 @@
+BEGIN;
+GRANT EXECUTE ON FUNCTION webos_accounting.deliver(uuid,uuid) TO :"files_role";
+COMMIT;

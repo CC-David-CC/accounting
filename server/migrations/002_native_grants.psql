@@ -1,0 +1,4 @@
+BEGIN;
+GRANT USAGE ON SCHEMA webos_accounting TO :"files_role";
+GRANT EXECUTE ON FUNCTION webos_accounting.bind_book(uuid,text[],text),webos_accounting.open_native(text[],uuid,bigint) TO :"files_role";
+COMMIT;
