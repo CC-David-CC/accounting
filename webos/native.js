@@ -71,6 +71,18 @@ function openBook(profile, document, codec, currency = 'USD') {
 window.prepareWebOSProject = async (doc, identity, codec) => {
   const books = projectBooks(doc).map(({profile, document}) => openBook(profile, document, codec));
   let active, change;
+  if (window.parent.undoSavedStatement) {
+    let pending;
+    window.undoSavedStatement = async (statement, reason) => {
+      const book = active.profile?.id ?? '@primary';
+      if (!pending || pending.book !== book || pending.statement !== statement || pending.reason !== reason) {
+        pending = {book, statement, reason, requestId:crypto.randomUUID()};
+      }
+      const handled = await window.parent.undoSavedStatement(pending);
+      pending = null;
+      return handled;
+    };
+  }
   const listen = (book) => book.store.on(() => { change(); if (book === active) refreshWorkspace(); });
   function show(book) {
     active = book;

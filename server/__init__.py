@@ -5,7 +5,33 @@ import logging
 import threading
 import time
 
-from webos_storage.policy import Denied
+from uuid import UUID
+
+from webos_storage.policy import Denied, exact, parts
+
+
+def dispatch(store, principal, request):
+    exact(request, ('resource','operation','path','revision','book','statement','reason','requestId','dirty'))
+    if request['resource'] != 'accounting' or request['operation'] != 'undo-statement':
+        raise Denied('Unknown Accounting operation')
+    path = list(parts(request['path']))
+    if not path or not path[-1].lower().endswith('.accountingbook'):
+        raise Denied('Choose an Accounting project')
+    if type(request['dirty']) is not bool or any(not isinstance(request[k],str) or not request[k]
+        for k in ('revision','book','statement','reason','requestId')):
+        raise Denied('Missing statement decision')
+    reason = request['reason']
+    if reason != reason.strip() or len(reason)>500 or str(UUID(request['requestId'])) != request['requestId']:
+        raise Denied('Invalid statement decision')
+    with store.tree(principal) as db:
+        bound, = db.execute('SELECT webos_accounting.statement_bound(%s,%s)',(path,request['revision'])).fetchone()
+        if not bound:
+            return {'mode':'local'}
+        if request['dirty']:
+            return {'mode':'save-first'}
+        revision, = db.execute('SELECT webos_accounting.undo_statement(%s,%s,%s,%s,%s,%s)',
+            (path,request['revision'],request['book'],request['statement'],reason,request['requestId'])).fetchone()
+    return {'mode':'accepted','acceptedRevision':revision}
 
 
 def read_native_project(db, names, item, ordinal):

@@ -83,7 +83,9 @@ def run(database):
         with signed():
             sql("SELECT webos_teams.create_business(%s,'Statement rehearsal')",(team,))
             initial = save(doc)
+            assert not sql("SELECT webos_accounting.statement_bound(%s,%s)",(path,revision(initial))).fetchone()[0]
             sql("SELECT webos_accounting.bind_book(%s,%s,%s)",(team,path,revision(initial)))
+            assert sql("SELECT webos_accounting.statement_bound(%s,%s)",(path,revision(initial))).fetchone()[0]
             collections["recons"] = records
             closing_failures = []
             def wrong_close(label, edit):

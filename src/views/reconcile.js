@@ -16,7 +16,7 @@ import { typeInfo } from '../lib/accounts.js';
 import { assertStatement, candidates, summarize, finishRecord, lastReconciliation, draftReconciliation, beginningBalance, undoLast } from '../lib/reconcile.js';
 
 export function renderReconcile(main, route) {
-  const accounts = store.accountsOfType('bank', 'creditCard', 'otherCurrentAsset');
+  const accounts = store.accountsOfType('bank', 'creditCard');
   const accountId = route.params[0];
   if (!accountId) return renderStart(main, route, accounts);
   const account = store.account(accountId);
@@ -78,7 +78,20 @@ function renderStart(main, route, accounts, preselect = null) {
             el('td.num', {}, formatMoney(r.endingBalance)),
             el('td.num', {}, r.adjustmentId ? formatMoney(store.total(store.txn(r.adjustmentId) || {}) || 0) : ''),
             el('td.actions-cell', {}, lastReconciliation(store, r.accountId)?.id === r.id ? el('button.row-link', { type: 'button', onclick: async () => {
-              if (await confirmDialog({ title: 'Undo this reconciliation?', message: 'Its transactions become unreconciled again. Use this when a statement was reconciled by mistake.', confirmLabel: 'Undo', danger: true })) { undoLast(store, r.accountId); toast('Reconciliation undone'); }
+              const reason = window.undoSavedStatement ? el('textarea.input', {maxLength:500, rows:2}) : null;
+              const confirmed = await confirmDialog({title:'Undo this reconciliation?',
+                message:'The transactions will be available to reconcile again. The journal entries stay in the book.',
+                extra:reason && field('Reason for undo', reason), confirmLabel:'Undo', danger:true});
+              if (!confirmed) return;
+              try {
+                if (reason && !reason.value.trim()) throw Error('Enter a reason for undoing the statement.');
+                if (reason && await window.undoSavedStatement(r.id, reason.value.trim())) return;
+                if (lastReconciliation(store, r.accountId)?.id !== r.id) throw Error('The latest statement changed. Review it again.');
+                undoLast(store, r.accountId);
+                toast('Reconciliation undone');
+              } catch (error) {
+                toastError(error.status === 409 ? Error('The saved book changed. Reopen it, or use Save as to keep your edits.') : error);
+              }
             } }, 'Undo') : null))))))) : null)));
 }
 
