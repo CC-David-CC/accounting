@@ -94,6 +94,7 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
 DECLARE who text:=webos_teams.manager(team); r webos_accounting.route; e webos_accounting.event; p webos_teams.project;
     d webos_accounting.delivery; f record; accepted record; b webos_accounting.book; doc jsonb; j jsonb; path text[]; field text[]; body bytea;
 BEGIN
+    IF NOT webos_files.preview_available('accounting') THEN RAISE EXCEPTION 'Accounting preview unavailable' USING ERRCODE='42501'; END IF;
     PERFORM pg_advisory_xact_lock(4831,0);
     SELECT ev.* INTO e FROM webos_accounting.event ev JOIN webos_accounting.route ch ON ch.route=ev.route
       WHERE ev.event=wanted AND ch.business=team;

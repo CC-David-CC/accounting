@@ -12,6 +12,7 @@ CREATE FUNCTION webos_accounting.advance() RETURNS double precision
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
 DECLARE who text:=webos_files.actor_for('read'); selected record; reason text;
 BEGIN
+    IF NOT webos_files.preview_available('accounting') THEN RETURN NULL; END IF;
     SELECT r.business,e.event,delay.retry_after INTO selected
       FROM webos_accounting.route r JOIN webos_accounting.event e USING(route)
       JOIN webos_teams.project p ON (p.business,p.project)=(r.business,r.destination)
@@ -42,6 +43,7 @@ CREATE FUNCTION webos_accounting.route_status(team uuid,source_names text[]) RET
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
 DECLARE who text:=webos_teams.manager(team); f record;
 BEGIN
+    IF NOT webos_files.preview_available('accounting') THEN RAISE EXCEPTION 'Accounting preview unavailable' USING ERRCODE='42501'; END IF;
     SELECT * INTO STRICT f FROM webos_files.file_info(source_names);
     RETURN QUERY SELECT r.source_book,r.destination_book,count(d.event),
         count(e.event)-count(d.event),(array_agg(delay.reason ORDER BY e.ordinal,e.event)

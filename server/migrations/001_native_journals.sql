@@ -157,6 +157,7 @@ CREATE FUNCTION webos_accounting.bind_book(team uuid,names text[],revision text)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
 DECLARE who text:=webos_teams.manager(team); p uuid; f record;
 BEGIN
+    IF NOT webos_files.preview_available('accounting') THEN RAISE EXCEPTION 'Accounting preview unavailable' USING ERRCODE='42501'; END IF;
     IF lower(names[cardinality(names)]) NOT LIKE '%.accountingbook' THEN RAISE EXCEPTION 'Expected Accounting file' USING ERRCODE='22023'; END IF;
     p:=webos_teams.bind_project(team,names,revision,'accounting');
     SELECT * INTO STRICT f FROM webos_files.file_info(names);
