@@ -7,6 +7,7 @@
  * afterwards shows up as a discrepancy instead of silently changing history.
  */
 import { typeInfo } from './accounts.js';
+import { isISODate } from './dates.js';
 
 /** Amount a transaction moves an account (debit positive). */
 export function amountOn(store, t, accountId) {
@@ -90,11 +91,13 @@ export function summarize(store, accountId, { endingBalance, selected, items }) 
 
 /** Record a finished reconciliation. Returns the record to save. */
 export function finishRecord(store, { accountId, statementDate, endingBalance, selected, draftId = null, adjustmentId = null }) {
-  const amounts = {};
-  for (const id of selected) {
-    const t = store.txn(id);
-    if (t) amounts[id] = amountOn(store, t, accountId);
+  assertStatement(store, accountId, statementDate, endingBalance);
+  const items = candidates(store, accountId, statementDate);
+  const valid = items.filter(({txn}) => selected.has(txn.id));
+  if (valid.length !== selected.size || summarize(store, accountId, {endingBalance, selected, items}).difference !== 0) {
+    throw Error('The selected entries do not match the statement ending balance.');
   }
+  const amounts = Object.fromEntries(valid.map(({txn, amount}) => [txn.id, amount]));
   const sign = typeInfo(store.account(accountId)?.type).sign;
   return {
     id: draftId || undefined,
@@ -108,6 +111,41 @@ export function finishRecord(store, { accountId, statementDate, endingBalance, s
     status: 'done',
     finishedAt: Date.now(),
   };
+}
+
+export function assertStatement(store, accountId, date, ending) {
+  if (!['bank', 'creditCard'].includes(store.account(accountId)?.type) || !isISODate(date)
+    || !Number.isSafeInteger(ending)) throw Error('Choose a bank account and enter a valid statement date and balance.');
+  if (date <= (lastReconciliation(store, accountId)?.statementDate || '')) {
+    throw Error('The statement date must follow the last completed reconciliation.');
+  }
+}
+
+export function validateReconciliations(store) {
+  const statements = [...store.recons.values()].sort((a, b) => String(a.statementDate).localeCompare(String(b.statementDate)));
+  const books = new Map();
+  for (const record of statements) {
+    const {accountId, statementDate, endingBalance, clearedIds} = record;
+    const account = store.account(accountId);
+    if (!['bank', 'creditCard'].includes(account?.type) || !isISODate(statementDate)
+      || !Number.isSafeInteger(endingBalance) || !Array.isArray(clearedIds)
+      || new Set(clearedIds).size !== clearedIds.length || clearedIds.some((id) => typeof id !== 'string' || !id)
+      || !['draft', 'done'].includes(record.status)) throw Error('Invalid bank reconciliation.');
+    if (record.status !== 'done') continue;
+    const state = books.get(accountId) || {date: '', balance: 0, cleared: new Set()};
+    const amounts = record.amounts;
+    if (statementDate <= state.date || record.beginningBalance !== state.balance || !amounts
+      || Object.keys(amounts).length !== clearedIds.length || clearedIds.some((id) => state.cleared.has(id)
+        || !Number.isSafeInteger(amounts[id]) || !amounts[id]) || (record.adjustmentId && !clearedIds.includes(record.adjustmentId))) {
+      throw Error('Invalid bank reconciliation history.');
+    }
+    const movement = clearedIds.reduce((total, id) => total + amounts[id], 0) * typeInfo(account.type).sign;
+    if (!Number.isSafeInteger(movement) || state.balance + movement !== endingBalance) {
+      throw Error('Invalid bank reconciliation ending balance.');
+    }
+    clearedIds.forEach((id) => state.cleared.add(id));
+    books.set(accountId, {date: statementDate, balance: endingBalance, cleared: state.cleared});
+  }
 }
 
 /** Undo the most recent reconciliation of an account (back to unreconciled). */

@@ -105,6 +105,8 @@ export function clearDraft(route, key) {
 
 /** Keep per-view UI state (filters, tabs) across re-renders. */
 const states = new Map();
+export function clearViewStates() { states.clear(); }
+
 export function viewState(key, defaults) {
   if (!states.has(key)) states.set(key, { ...defaults });
   return states.get(key);

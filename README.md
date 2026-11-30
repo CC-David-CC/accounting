@@ -2,6 +2,8 @@
 
 Record transactions, maintain a chart of accounts, reconcile bank statements, and review reports. Open **Office → Accounting** and use the journal to record a balanced entry with its source document.
 
+Use **Location books** to maintain separate charts, journals, reconciliations and reports within a project. Choose each book's currency and time zone before posting. To correct a reconciled entry, open its **More** menu and create a dated correction journal. A journal reversal posts an offsetting entry with a reason and keeps the original available for review.
+
 Save an editable `.accountingbook` project in **My files**. Reopen it from Files to keep working with the ledger and its transaction attachments. Signed-in books belong to the WebOS workspace. Anon books are temporary within the guest session.
 
 With Node 24.22.3, run `npm ci`, `npm test -- --maxWorkers=2`, and `npm run build`. The JavaScript editor is packaged for the WebOS Desktop document host. [Integration and review notes](WEBOS.md)

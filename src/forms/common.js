@@ -211,6 +211,8 @@ export function filledLines(lines, isBlank) {
  * only keeps their names and paths.
  */
 export function attachmentsBlock(doc, onChange) {
+  const workspace = documents;
+  const readOnly = doc.voided || store.isProtectedTxn(doc.id);
   const removed = [];
   const list = el('ul.attach-list');
   const input = el('input', { type: 'file', multiple: true, tabIndex: -1, 'aria-hidden': 'true', style: { display: 'none' } });
@@ -222,7 +224,7 @@ export function attachmentsBlock(doc, onChange) {
       const open = el('button.link-btn', { type: 'button' }, a.name);
       open.addEventListener('click', async () => {
         try {
-          const blob = await documents.read(a.path);
+          const blob = await workspace.read(a.path);
           const url = URL.createObjectURL(blob.type ? blob : new Blob([blob], { type: a.type || 'application/octet-stream' }));
           if (!/^(image\/(png|jpeg|webp|gif)|application\/pdf|text\/plain)$/.test(blob.type)) {
             const link=document.createElement('a');link.href=url;link.download=a.name;link.click();
@@ -240,7 +242,7 @@ export function attachmentsBlock(doc, onChange) {
         render();
         onChange?.();
       });
-      list.append(el('li', {}, el('span', { html: icon('paperclip', 14) }), open, el('span.muted', {}, ` ${Math.max(1, Math.round((a.size || 0) / 1024))} KB`), rm));
+      list.append(el('li', {}, el('span', { html: icon('paperclip', 14) }), open, el('span.muted', {}, ` ${Math.max(1, Math.round((a.size || 0) / 1024))} KB`), !readOnly && rm));
     }
   };
   input.addEventListener('change', async () => {
@@ -252,7 +254,7 @@ export function attachmentsBlock(doc, onChange) {
       for (const f of files) {
         if (f.size > 25 * 1024 * 1024) { toast(`${f.name} is larger than 25 MB and was skipped.`); continue; }
         const safe = f.name.replace(/[\\/:*?"<>|]/g, '_');
-        const item = await documents.write(`attachments/${doc.id}/${safe}`, f, { createMissingParents: true, dedupeName: true });
+        const item = await workspace.write(`attachments/${doc.id}/${safe}`, f, { createMissingParents: true, dedupeName: true });
         doc.attachments = [...(doc.attachments || []), { name: item?.name || safe, path: item?.path || `attachments/${doc.id}/${safe}`, size: f.size, type: f.type }];
       }
       status.textContent = 'Uploaded';
@@ -265,10 +267,10 @@ export function attachmentsBlock(doc, onChange) {
   });
   addBtn.addEventListener('click', () => input.click());
   render();
-  const node = el('div.attachments', {}, el('div.field-label', {}, 'Attachments'), list, el('div.row', {}, addBtn, status), input);
+  const node = el('div.attachments', {}, el('div.field-label', {}, 'Attachments'), list, !readOnly && el('div.row', {}, addBtn, status), !readOnly && input);
   /** Call after the transaction is saved: removes the files taken off it. */
   node.commit = () => {
-    for (const path of removed.splice(0)) documents.delete(path).catch(() => {});
+    for (const path of removed.splice(0)) workspace.delete(path).catch(() => {});
   };
   return node;
 }

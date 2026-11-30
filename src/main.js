@@ -14,10 +14,10 @@ import { installShortcuts, onShortcut } from './ui/shortcuts.js';
 import { topLayer } from './ui/dialog.js';
 import { store } from './lib/store.js';
 import { setMoneyDefaults } from './lib/money.js';
-import { setDateStyle } from './lib/dates.js';
+import { setBookTimeZone, setDateStyle } from './lib/dates.js';
 import { runRecurring } from './lib/recurring-run.js';
 import { renderHome } from './views/home.js';
-import { emptyState } from './views/page.js';
+import { clearViewStates, emptyState } from './views/page.js';
 import { openTxn, openNew, openContactForm, openItemForm, openAccountForm } from './forms/lazy.js';
 
 const root = document.getElementById('app');
@@ -26,6 +26,7 @@ let shell = null;
 function applySettings() {
   setMoneyDefaults({ currency: store.settings.currency || 'USD' });
   setDateStyle(store.settings.dateStyle || 'mdy');
+  setBookTimeZone(store.settings.timeZone);
   shell?.setCompany(store.settings.company?.name);
   document.title = `${store.settings.company?.name ? `${store.settings.company.name} - ` : ''}Accounting`;
 }
@@ -165,13 +166,25 @@ function queueRefresh() {
 let pendingRefresh = false;
 setInterval(() => { if (pendingRefresh && !topLayer()) { pendingRefresh = false; rerender(); } }, 400);
 
-export function mountWorkspace(identity,change) {
-  const user={username:identity.displayName,uuid:identity.owner};
+let user;
+export function mountWorkspace(identity, bookTools) {
+  user = {username:identity.displayName,uuid:identity.owner};
   applySettings();applyTheme(store.settings.theme || 'system');
-  shell=mountShell(root,{user,picture:null});
-  store.on(()=>{change();queueRefresh();});
+  shell=mountShell(root,{user,picture:null,bookTools});
+  applySettings();
   document.addEventListener('company:changed',applySettings);
   wireShortcuts();
   startRouter(renderPage);
+  runRecurring(store);
+}
+
+export function refreshWorkspace() { queueRefresh(); }
+
+export function switchWorkspace() {
+  clearViewStates();
+  lastRoute = null;
+  applySettings();
+  applyTheme(store.settings.theme || 'system');
+  navigate('report/journal', {replace: true});
   runRecurring(store);
 }

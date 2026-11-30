@@ -6,7 +6,7 @@ import { openFrame } from './frame.js';
 import { contactPicker, accountPicker, lineGrid, filledLines, attachmentsBlock, headline, recentMenu } from './common.js';
 import { store } from '../lib/store.js';
 import { newId } from '../lib/ids.js';
-import { TXN_TYPES, PAYMENT_METHODS } from '../lib/txn.js';
+import { TXN_TYPES, PAYMENT_METHODS, typeLabel } from '../lib/txn.js';
 import { formatMoney } from '../lib/money.js';
 import { today, formatDate } from '../lib/dates.js';
 import { txnMoreActions } from './actions.js';
@@ -123,7 +123,7 @@ export function openDepositForm({ id = null, draft = null, onSaved = null } = {}
     title: 'Deposit',
     body,
     // A void transaction is kept for the record; it cannot be edited.
-    readOnly: !!existing?.voided,
+    readOnly: !!(existing && (existing.voided || store.isProtectedTxn(existing.id))),
     isDirty: () => dirty,
     onAddLine: () => grid.addLine(),
     history: recentMenu('deposit', async (tid) => { if (await frame.requestClose()) openDepositForm({ id: tid }); }),
@@ -189,7 +189,7 @@ export function openTransferForm({ type = 'transfer', id = null, draft = null, o
     title: meta.label,
     body,
     // A void transaction is kept for the record; it cannot be edited.
-    readOnly: !!existing?.voided,
+    readOnly: !!(existing && (existing.voided || store.isProtectedTxn(existing.id))),
     isDirty: () => dirty,
     history: recentMenu(type, async (tid) => { if (await frame.requestClose()) openTransferForm({ type, id: tid }); }),
     onRecurring: () => openRecurringFromTxn({ ...doc }),
@@ -280,9 +280,11 @@ export function openJournalForm({ id = null, draft = null, onSaved = null } = {}
   memo.addEventListener('input', () => { doc.memo = memo.value; touch(); });
 
   const journalFiles = attachmentsBlock(doc, touch);
+  const original = store.txn(doc.correctionOf || doc.reversalOf);
   const body = el('div.doc-sheet', {},
     el('div.doc-band.doc-band-plain', {}, el('div.doc-meta.doc-meta-inline', {}, field('Journal date', date, { required: true }), field('Journal no.', num))),
     doc.voided ? el('div.banner.banner-info', {}, el('strong', {}, 'This journal entry is void.')) : null,
+    original && el('div.banner.banner-info', {}, `${doc.reversalOf ? 'Reversal' : 'Correction'} of ${typeLabel(original.type).toLowerCase()} #${original.num || original.id}.`, !existing && ' Enter a reason in Memo.'),
     el('section.doc-lines', { 'aria-label': 'Journal lines' }, grid.root),
     el('div.doc-bottom', {}, el('div.doc-notes', {}, field('Memo', memo), journalFiles), totals));
 
@@ -290,11 +292,11 @@ export function openJournalForm({ id = null, draft = null, onSaved = null } = {}
     title: existing ? `Journal entry #${doc.num || ''}` : 'Journal entry',
     body,
     // A void transaction is kept for the record; it cannot be edited.
-    readOnly: !!existing?.voided,
+    readOnly: !!(existing && (existing.voided || store.isProtectedTxn(existing.id))),
     isDirty: () => dirty,
     onAddLine: () => grid.addLine(),
     history: recentMenu('journal', async (tid) => { if (await frame.requestClose()) openJournalForm({ id: tid }); }),
-    onRecurring: () => openRecurringFromTxn({ ...doc, lines: filledLines(lines).map(stripSuggest) }),
+    onRecurring: !doc.correctionOf && !doc.reversalOf ? () => openRecurringFromTxn({ ...doc, lines: filledLines(lines).map(stripSuggest) }) : null,
     more: txnMoreActions(existing, { reopen: (t) => openJournalForm({ id: t.id }), close: () => frame.requestClose() }),
     onSave: (mode) => {
       const record = { ...doc, lines: filledLines(lines, (l) => !l.accountId && !l.debit && !l.credit).map(stripSuggest) };

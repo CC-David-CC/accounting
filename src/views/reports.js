@@ -110,7 +110,12 @@ export function renderReport(main, route) {
   const ms = Math.round(performance.now() - t0);
 
   const sheet = reportSheet(report, st, rerender, { from, to });
-  const exportCsv = () => download(toCSV(reportToRows(report)), `${report.title.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}-${today()}.csv`, 'text/csv');
+  const exportCsv = () => {
+    const book = [['Company', store.settings.company.name], ['Currency', store.settings.currency],
+      ['Time zone', store.settings.timeZone || 'Browser calendar'], ['Book date', today()]];
+    const filename = `${report.title.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}-${store.settings.currency}-${today()}.csv`;
+    download(toCSV([...book, ...reportToRows(report)]), filename, 'text/csv');
+  };
   const fav = (store.settings.favoriteReports || []).includes(id);
 
   swap(main, el('div.page.wide', {},

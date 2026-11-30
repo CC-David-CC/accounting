@@ -11,7 +11,7 @@ import { newId } from './ids.js';
 import { defaultAccounts, sortChart, typeInfo, accountLabel, descendantIds, ROLES } from './accounts.js';
 import { TXN_TYPES, txnTotal, validateTxn, docStatus, TERMS, salesTotals, postings as postingsOf, primaryAccountId, withSnapshots, withoutSnapshots, freezeOldValues } from './txn.js';
 import { Ledger } from './ledger.js';
-import { today } from './dates.js';
+import { isISODate, today } from './dates.js';
 import { sum } from './money.js';
 
 export const COLLECTIONS = {
@@ -34,6 +34,7 @@ export const DEFAULT_SETTINGS = {
   dateStyle: 'mdy',
   fiscalStartMonth: 1,
   closeDate: null,
+  timeZone: null,
   defaultTerms: 'net30',
   terms: TERMS,
   paymentsToUndeposited: false,
@@ -62,7 +63,7 @@ export class Store {
     this.sync = null;
     this.user = null;
     this.readOnly = false;
-    this.clock = () => today();
+    this.clock = () => today(undefined, this.settings.timeZone);
     this.reset();
   }
 
@@ -176,9 +177,16 @@ export class Store {
 
   saveSettings(patch) {
     this._guard();
+    if (patch.currency && patch.currency !== this.settings.currency && this.hasCurrencyActivity()) {
+      throw new Error('The book currency is fixed after activity has been recorded. Create a separate book for another currency.');
+    }
     this.settings = mergeDefaults(this.settings, patch);
     if (this.sync) this.sync.put('settings', this.settings);
     this.emit({ collections: new Set(['settings']) });
+  }
+
+  hasCurrencyActivity() {
+    return this.txns.size > 0 || this.bankLines.size > 0 || this.recons.size > 0 || this.items.size > 0 || this.recurring.size > 0;
   }
 
   // --------------------------------------------------------- new company
@@ -532,6 +540,10 @@ export class Store {
   checkTxn(t, { allowLocked = false } = {}) {
     const errors = validateTxn(t, this.ctx());
     const prev = t.id ? this.txns.get(t.id) : null;
+    if (prev && this.isProtectedTxn(prev.id)) errors.push('This entry is protected by reconciliation or a linked journal. Create a dated correction instead.');
+    if (t.correctionOf || t.reversalOf) {
+      try { this.assertJournalLink(t); } catch (error) { errors.push(error.message); }
+    }
     // Postings to an account that no longer exists would drop out of every report.
     if (postingsOf(t, 'accrual', this.ctx()).some((p) => p.accountId && p.amount && !this.accounts.has(p.accountId))) {
       errors.push('An account on this transaction was deleted. Choose another account.');
@@ -585,6 +597,66 @@ export class Store {
     return errors;
   }
 
+  isProtectedTxn(id) {
+    const txn = this.txns.get(id);
+    return !!(txn?.correctionOf || txn?.reversalOf || this.reconciledThrough(id) || this.linkedJournalSources().has(id));
+  }
+
+  linkedJournalSources() {
+    return this.memo('linked-journals', () => new Set([...this.txns.values()]
+      .flatMap((entry) => [entry.correctionOf, entry.reversalOf]).filter(Boolean)));
+  }
+
+  reconciledThrough(id) {
+    return this.memo('reconciled-by-transaction', () => {
+      const dates = new Map();
+      for (const record of this.recons.values()) {
+        if (record.status !== 'done') continue;
+        for (const txnId of record.clearedIds || []) {
+          if (record.statementDate > (dates.get(txnId) || '')) dates.set(txnId, record.statementDate);
+        }
+      }
+      return dates;
+    }).get(id);
+  }
+
+  assertJournalLink(entry, { archived = false } = {}) {
+    const {id, correctionOf, reversalOf, date, memo} = entry;
+    const sourceId = correctionOf || reversalOf;
+    const original = this.txn(sourceId);
+    if (entry.type !== 'journal' || entry.voided || !original || original.voided || id === sourceId
+      || (correctionOf && reversalOf) || TXN_TYPES[original.type].nonPosting || !String(memo || '').trim()) {
+      throw Error('Invalid linked journal. Choose a posted original and enter a reason.');
+    }
+    const cutoff = archived ? '' : this.reconciledThrough(sourceId);
+    if (!isISODate(date) || date < original.date || (cutoff && date <= cutoff)) {
+      throw Error('Use a date on or after the original entry and after its reconciled statement.');
+    }
+    if (reversalOf) {
+      if (original.type !== 'journal' || [...this.txns.values()].some((txn) => txn.id !== id && txn.reversalOf === sourceId)) {
+        throw Error('This journal has already been reversed or is unavailable for journal reversal.');
+      }
+      const totals = new Map();
+      const add = (line) => {
+        const key = JSON.stringify([line.accountId, line.contactId || null]);
+        totals.set(key, (totals.get(key) || 0) + line.amount);
+      };
+      this.ledgerPostingsOf(original).forEach(add);
+      postingsOf(entry, 'accrual', this.ctx()).forEach(add);
+      if ([...totals.values()].some(Boolean)) throw Error('A reversal must exactly offset the original postings.');
+    }
+  }
+
+  reverseTxn(id, { date, reason }) {
+    const original = this.txn(id);
+    if (!original || original.type !== 'journal' || original.voided) throw Error('Choose a journal entry to reverse.');
+    const lines = this.ledgerPostingsOf(original).map(({accountId, amount, contactId}) => ({
+      accountId, contactId, debit: Math.max(0, -amount), credit: Math.max(0, amount),
+    }));
+    return this.saveTxn({type: 'journal', num: this.nextNumber('journal'), date, memo: reason,
+      reversalOf: id, lines, attachments: []});
+  }
+
   /**
    * A credit memo or vendor credit from a closed period may still be applied
    * to (or taken off) documents in the open period: nothing it posts depends
@@ -612,11 +684,13 @@ export class Store {
   /** Deleting or voiding changes the records that point at it; they must be in an open period too. */
   _assertDependentsOpen(id) {
     for (const other of this.txns.values()) {
-      if (other.id === id || !this.isLocked(other.date)) continue;
+      if (other.id === id || (!this.isLocked(other.date) && !this.isProtectedTxn(other.id))) continue;
       // A closed-period credit may be taken off an open-period document (see _onlyAppliesCredit).
       const credit = other.type === 'creditMemo' || other.type === 'vendorCredit';
       const refers = (!credit && other.applied?.some((a) => a.txnId === id)) || (other.type === 'deposit' && other.lines?.some((l) => l.paymentId === id));
-      if (refers) throw new Error(`A ${TXN_TYPES[other.type].label.toLowerCase()} dated in the closed period (through ${this.settings.closeDate}) depends on this transaction.`);
+      if (refers) throw new Error(this.isLocked(other.date)
+        ? `A ${TXN_TYPES[other.type].label.toLowerCase()} dated in the closed period (through ${this.settings.closeDate}) depends on this transaction.`
+        : `A protected ${TXN_TYPES[other.type].label.toLowerCase()} depends on this transaction.`);
     }
   }
 
@@ -624,6 +698,7 @@ export class Store {
   deleteTxn(id, { allowLocked = false } = {}) {
     const t = this.txns.get(id);
     if (!t) return;
+    if (!allowLocked && this.isProtectedTxn(id)) throw Error('This entry is protected by reconciliation or a linked journal.');
     if (!allowLocked && this.isLocked(t.date)) throw new Error(`The books are closed through ${this.settings.closeDate}.`);
     if (!allowLocked) this._assertDependentsOpen(id);
     // Everything this changes is returned as it was, so Undo restores all of it.
@@ -664,6 +739,7 @@ export class Store {
   voidTxn(id) {
     const t = this.txns.get(id);
     if (!t) return;
+    if (this.isProtectedTxn(id)) throw Error('This entry is protected by reconciliation or a linked journal.');
     if (this.isLocked(t.date)) throw new Error(`The books are closed through ${this.settings.closeDate}.`);
     this._assertDependentsOpen(id);
     this.batch(({ put }) => {
@@ -688,6 +764,8 @@ export class Store {
     delete copy.updatedAt;
     delete copy.voided;
     delete copy.attachments;
+    delete copy.correctionOf;
+    delete copy.reversalOf;
     copy.applied = copy.applied ? [] : undefined;
     copy.date = this.clock();
     if (TXN_TYPES[t.type].numbered) copy.num = this.nextNumber(t.type);
@@ -809,4 +887,5 @@ export class Store {
   }
 }
 
-export const store = new Store();
+export let store = new Store();
+export function useStore(active) { store = active; }

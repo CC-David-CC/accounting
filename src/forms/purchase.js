@@ -300,7 +300,7 @@ export function openPurchaseForm({ type = 'expense', id = null, draft = null, on
     title: existing ? `${meta.label}${doc.num ? ` #${doc.num}` : ''}` : meta.label,
     body,
     // A void transaction is kept for the record; it cannot be edited.
-    readOnly: !!existing?.voided,
+    readOnly: !!(existing && (existing.voided || store.isProtectedTxn(existing.id))),
     onSave: save,
     isDirty: () => dirty,
     // Into the item lines when working there, otherwise the categories.

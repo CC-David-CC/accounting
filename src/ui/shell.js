@@ -64,7 +64,7 @@ export function openCreateMenu(anchor) {
   openPopover(anchor, content, { label: 'Create', className: 'create-pop' });
 }
 
-export function mountShell(root, { user, picture }) {
+export function mountShell(root, { user, picture, bookTools }) {
   let collapsed = false;
   try { collapsed = localStorage.getItem(LS_PANEL) === 'collapsed'; } catch {}
   if (window.matchMedia('(max-width: 1100px)').matches) collapsed = true;
@@ -137,7 +137,7 @@ export function mountShell(root, { user, picture }) {
     menuBtn,
     el('div.topbar-company', {}, companyName),
     search.root,
-    el('div.topbar-actions', {}, searchToggle, helpBtn, settingsBtn, userBtn));
+    el('div.topbar-actions', {}, bookTools, searchToggle, helpBtn, settingsBtn, userBtn));
 
   // ------------------------------------------------------------- panel
   const panel = el('nav.panel', { id: 'section-panel', 'aria-label': 'Sections' });

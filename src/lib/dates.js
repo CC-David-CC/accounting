@@ -10,8 +10,26 @@ export function pad2(n) {
   return String(n).padStart(2, '0');
 }
 
-/** Today as an ISO date in the user's local calendar. */
-export function today(now = new Date()) {
+const clocks = new Map();
+let activeTimeZone = null;
+
+export function isBookTimeZone(zone) {
+  if (typeof zone !== 'string' || !/^[A-Za-z][A-Za-z0-9_+/-]*$/.test(zone)) return false;
+  if (clocks.has(zone)) return true;
+  try {
+    clocks.set(zone, new Intl.DateTimeFormat('en-CA', {timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit'}));
+    return true;
+  } catch { return false; }
+}
+
+export function setBookTimeZone(zone) { activeTimeZone = zone; }
+
+/** Today as an ISO date in the book's local calendar. */
+export function today(now = new Date(), zone = activeTimeZone) {
+  if (isBookTimeZone(zone)) {
+    const parts = Object.fromEntries(clocks.get(zone).formatToParts(now).map(({type, value}) => [type, value]));
+    return `${parts.year.padStart(4, '0')}-${parts.month}-${parts.day}`;
+  }
   return `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
 }
 

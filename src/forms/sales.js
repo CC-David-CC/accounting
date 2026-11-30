@@ -349,7 +349,7 @@ export function openSalesForm({ type = 'invoice', id = null, draft = null, onSav
     title: existing ? `${meta.label} #${doc.num || ''}`.trim() : meta.label,
     body,
     // A void transaction is kept for the record; it cannot be edited.
-    readOnly: !!existing?.voided,
+    readOnly: !!(existing && (existing.voided || store.isProtectedTxn(existing.id))),
     onSave: save,
     isDirty: () => dirty,
     onAddLine: () => grid.addLine(),

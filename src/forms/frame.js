@@ -36,12 +36,13 @@ export function openFrame({
   historyBtn?.addEventListener('click', () => openMenu(historyBtn, history(), { label: 'Recent transactions' }));
   const head = el('header.form-head', {}, historyBtn, titleEl, el('div.spacer'), closeBtn);
   const scroller = el('div.form-body', {}, body);
+  if (readOnly) for (const control of scroller.querySelectorAll('input, select, textarea')) control.disabled = true;
   const errors = el('div.form-errors', { role: 'alert', hidden: true });
 
   const moreBtn = more.length ? el('button.btn.btn-ghost', { type: 'button', 'aria-haspopup': 'menu', 'aria-expanded': 'false' }, 'More', el('span', { html: icon('chevUp', 16) })) : null;
   moreBtn?.addEventListener('click', () => openMenu(moreBtn, more.map((m) => (m === 'sep' ? m : { ...m, onClick: () => run(m.onClick) })), { label: 'More actions' }));
   const printBtn = onPrint ? el('button.btn.btn-ghost.hide-mobile', { type: 'button', onclick: () => onPrint() }, 'Print or download') : null;
-  const recurBtn = onRecurring ? el('button.btn.btn-ghost.hide-mobile', { type: 'button', onclick: () => onRecurring() }, 'Make recurring') : null;
+  const recurBtn = onRecurring && !readOnly ? el('button.btn.btn-ghost.hide-mobile', { type: 'button', onclick: () => onRecurring() }, 'Make recurring') : null;
 
   const saveBtn = el('button.btn', { type: 'button' }, 'Save');
   const primary = el('button.btn.btn-primary', { type: 'button' }, primaryLabel);

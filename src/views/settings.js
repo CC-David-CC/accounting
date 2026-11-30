@@ -10,9 +10,7 @@ import { store } from '../lib/store.js';
 import { exportBackup, restoreBackup, validateBackup, eraseAll } from '../lib/backup.js';
 import { loadSample, sampleConflicts } from '../lib/sample.js';
 import { monthName, today, formatDate } from '../lib/dates.js';
-import { formatMoney } from '../lib/money.js';
-
-const CURRENCIES = ['USD', 'CAD', 'EUR', 'GBP', 'AUD', 'NZD', 'JPY', 'CHF', 'SEK', 'NOK', 'DKK', 'INR', 'SGD', 'HKD', 'ZAR', 'MXN', 'BRL'];
+import { CURRENCIES, formatMoney } from '../lib/money.js';
 
 function section(title, desc, ...children) {
   return el('section.settings-section', {}, el('div.settings-section-head', {}, el('h2', {}, title), desc ? el('p.field-hint', {}, desc) : null), el('div.settings-section-body', {}, children));
@@ -43,6 +41,7 @@ export function renderSettings(main, route) {
   } else if (st.tab === 'prefs') {
     const terms = selectInput({ options: (s.terms || []).map((t) => [t.id, t.name]), value: s.defaultTerms, ariaLabel: 'Default terms', onChange: (v) => save({ defaultTerms: v }) });
     const currency = selectInput({ options: CURRENCIES.map((c) => [c, c]), value: s.currency, ariaLabel: 'Home currency', onChange: (v) => save({ currency: v }, 'Currency changed') });
+    currency.disabled = store.hasCurrencyActivity();
     const dateStyle = selectInput({ options: [['mdy', 'MM/DD/YYYY'], ['dmy', 'DD/MM/YYYY'], ['ymd', 'YYYY-MM-DD']], value: s.dateStyle, ariaLabel: 'Date format', onChange: (v) => save({ dateStyle: v }, 'Date format changed') });
     const fy = selectInput({ options: Array.from({ length: 12 }, (_, i) => [String(i + 1), monthName(i + 1)]), value: String(s.fiscalStartMonth), ariaLabel: 'First month of fiscal year', onChange: (v) => save({ fiscalStartMonth: +v }) });
     const method = segmented({ options: [['accrual', 'Accrual'], ['cash', 'Cash']], value: s.accountingMethod, ariaLabel: 'Accounting method for reports', onChange: (v) => save({ accountingMethod: v }) });
@@ -57,7 +56,7 @@ export function renderSettings(main, route) {
       section('Accounting', null,
         el('div.form-grid', {}, field('First month of fiscal year', fy), field('Accounting method for reports', method)),
         checkbox({ checked: s.showAccountNumbers !== false, label: 'Show account numbers', onChange: (v) => save({ showAccountNumbers: v }) })),
-      section('Currency and formats', 'Amounts are recorded in one home currency.',
+      section('Currency and formats', 'Amounts are recorded in one home currency. Activity fixes the currency for this book.',
         el('div.form-grid', {}, field('Home currency', currency), field('Date format', dateStyle))),
       section('Payment terms', 'Terms set the due date from the invoice or bill date.', termsEditor(rerender)));
   } else if (st.tab === 'close') {

@@ -9,6 +9,8 @@ import { toast, toastError } from '../ui/toast.js';
 import { store } from '../lib/store.js';
 import { TXN_TYPES } from '../lib/txn.js';
 import { formatMoney } from '../lib/money.js';
+import { field, dateInput } from '../ui/fields.js';
+import { addDays, today } from '../lib/dates.js';
 
 async function forms() {
   return import('./index.js');
@@ -38,6 +40,22 @@ export function txnMoreActions(existing, { reopen, close } = {}) {
     (await forms()).openTxnForm({ type: t.type, draft: copy });
   } });
   if (!meta.nonPosting) items.push({ label: 'Transaction journal', icon: 'journal', onClick: () => showJournal(store.txn(t.id)) });
+  if (!meta.nonPosting && !t.voided) {
+    const statement = store.reconciledThrough(t.id);
+    const day = [today(), t.date, statement && addDays(statement, 1), store.settings.closeDate && addDays(store.settings.closeDate, 1)]
+      .filter(Boolean).sort().at(-1);
+    items.push({ label: 'Create correction journal', icon: 'journal', onClick: async () => {
+      if (!(await leave())) return;
+      (await forms()).openTxnForm({ type: 'journal', draft: { date: day, correctionOf: t.id } });
+    } });
+    if (t.type === 'journal' && ![...store.txns.values()].some((entry) => entry.reversalOf === t.id)) {
+      items.push({ label: 'Reverse journal entry', icon: 'undo', onClick: async () => {
+        if (!(await leave())) return;
+        reverseJournal(t, day);
+      } });
+    }
+  }
+  if (store.isProtectedTxn(t.id)) return items;
   items.push('sep');
   if (!meta.nonPosting && !t.voided) {
     items.push({ label: 'Void', icon: 'ban', onClick: async () => {
@@ -60,6 +78,22 @@ export function txnMoreActions(existing, { reopen, close } = {}) {
     } catch (err) { toastError(err); return null; }
   } });
   return items;
+}
+
+function reverseJournal(entry, day) {
+  const date = dateInput({value: day, ariaLabel: 'Reversal date', required: true});
+  const reason = el('textarea.input', {rows: 3, maxlength: 500, required: true, 'aria-label': 'Reversal reason'});
+  const error = el('p', {role: 'alert'});
+  const button = el('button.btn.btn-primary', {type: 'submit'}, 'Post reversal');
+  const form = el('form.stack', {onsubmit: (event) => {
+    event.preventDefault();
+    try {
+      store.reverseTxn(entry.id, {date: date.value, reason: reason.value.trim()});
+      dialog.close();
+      toast('Reversal posted');
+    } catch (failure) { error.textContent = failure.message; }
+  }}, field('Reversal date', date, {required: true}), field('Reason', reason, {required: true}), error, button);
+  const dialog = openDialog({title: 'Reverse journal entry', body: form});
 }
 
 export function showJournal(t) {

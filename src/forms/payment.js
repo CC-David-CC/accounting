@@ -312,7 +312,7 @@ export function openPaymentForm({ type = 'payment', id = null, draft = null, onS
     title: ar ? (existing ? 'Payment' : 'Record payment') : existing ? 'Bill payment' : 'Pay bill',
     body,
     // A void transaction is kept for the record; it cannot be edited.
-    readOnly: !!existing?.voided,
+    readOnly: !!(existing && (existing.voided || store.isProtectedTxn(existing.id))),
     onSave: save,
     isDirty: () => dirty,
     history: recentMenu(type, async (tid) => { if (await frame.requestClose()) openPaymentForm({ type, id: tid }); }),

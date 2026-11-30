@@ -3,7 +3,7 @@ import { el, swap } from '../ui/dom.js';
 import { icon } from '../ui/icons.js';
 import { field, moneyInput, dateInput, selectInput } from '../ui/fields.js';
 import { amountNode, dateText } from '../ui/format.js';
-import { toast } from '../ui/toast.js';
+import { toast, toastError } from '../ui/toast.js';
 import { confirmDialog } from '../ui/dialog.js';
 import { navigate } from '../ui/router.js';
 import { pageHead, emptyState, viewState, tabs, pageDraft } from './page.js';
@@ -13,7 +13,7 @@ import { typeLabel } from '../lib/txn.js';
 import { formatMoney } from '../lib/money.js';
 import { formatDate, today, endOfMonth, addMonths } from '../lib/dates.js';
 import { typeInfo } from '../lib/accounts.js';
-import { candidates, summarize, finishRecord, lastReconciliation, draftReconciliation, beginningBalance, undoLast } from '../lib/reconcile.js';
+import { assertStatement, candidates, summarize, finishRecord, lastReconciliation, draftReconciliation, beginningBalance, undoLast } from '../lib/reconcile.js';
 
 export function renderReconcile(main, route) {
   const accounts = store.accountsOfType('bank', 'creditCard', 'otherCurrentAsset');
@@ -62,9 +62,10 @@ function renderStart(main, route, accounts, preselect = null) {
         el('div', {}, el('button.btn.btn-primary', {
           type: 'button',
           onclick: () => {
-            if (ending === null || ending === undefined) { toast('Enter the statement ending balance.'); end.input.focus(); return; }
+            try { assertStatement(store, accountId, statementDate, ending); } catch (error) { toastError(error); return; }
             const existing = draftReconciliation(store, accountId);
-            store.put('recons', { ...(existing || {}), accountId, statementDate, endingBalance: ending, status: 'draft', clearedIds: existing?.clearedIds || autoTick(accountId, statementDate) });
+            const clearedIds = existing?.statementDate === statementDate ? existing.clearedIds : autoTick(accountId, statementDate);
+            store.put('recons', { ...(existing || {}), accountId, statementDate, endingBalance: ending, status: 'draft', clearedIds });
             navigate(`reconcile/${accountId}`);
           },
         }, 'Start reconciling')))),
@@ -94,6 +95,8 @@ function renderSession(main, account, draft) {
   const st = viewState(`recon:${draft.id}`, { tab: 'all' });
   const selected = new Set(draft.clearedIds || []);
   const items = candidates(store, account.id, draft.statementDate);
+  const available = new Set(items.map(({txn}) => txn.id));
+  for (const id of selected) if (!available.has(id)) selected.delete(id);
   const sign = typeInfo(account.type).sign;
   const card = account.type === 'creditCard';
   const sum = summarize(store, account.id, { endingBalance: draft.endingBalance, selected, items });
@@ -135,20 +138,32 @@ function renderSession(main, account, draft) {
   table.append(tb);
 
   const finish = async () => {
+    try { assertStatement(store, account.id, draft.statementDate, draft.endingBalance); } catch (error) { toastError(error); return; }
     let adjustmentId = null;
     if (sum.difference !== 0) {
       const ok = await confirmDialog({ title: 'Your books do not match the statement', message: `There is a difference of ${formatMoney(sum.difference)}. You can keep looking, or add an adjustment to Reconciliation Adjustments so the books match.`, confirmLabel: 'Add adjustment and finish', cancelLabel: 'Keep looking' });
       if (!ok) return;
       const diffDebit = sum.difference * sign; // natural -> debit sign
       const disc = store.roleAccount('reconDiscrepancy');
-      const adj = store.saveTxn({ type: 'journal', date: draft.statementDate, num: store.nextNumber('journal'), memo: `Reconciliation adjustment for ${account.name}`, lines: [
-        { accountId: account.id, debit: Math.max(diffDebit, 0), credit: Math.max(-diffDebit, 0), desc: 'Reconciliation adjustment' },
-        { accountId: disc, debit: Math.max(-diffDebit, 0), credit: Math.max(diffDebit, 0), desc: 'Reconciliation adjustment' },
-      ] }, { allowLocked: true });
+      let adj;
+      try {
+        assertStatement(store, account.id, draft.statementDate, draft.endingBalance);
+        adj = store.saveTxn({ type: 'journal', date: draft.statementDate, num: store.nextNumber('journal'), memo: `Reconciliation adjustment for ${account.name}`, lines: [
+          { accountId: account.id, debit: Math.max(diffDebit, 0), credit: Math.max(-diffDebit, 0), desc: 'Reconciliation adjustment' },
+          { accountId: disc, debit: Math.max(-diffDebit, 0), credit: Math.max(diffDebit, 0), desc: 'Reconciliation adjustment' },
+        ] });
+      } catch (error) { toastError(error); return; }
       adjustmentId = adj.id;
       selected.add(adj.id);
     }
-    const rec = finishRecord(store, { accountId: account.id, statementDate: draft.statementDate, endingBalance: draft.endingBalance, selected, draftId: draft.id, adjustmentId });
+    let rec;
+    try {
+      rec = finishRecord(store, { accountId: account.id, statementDate: draft.statementDate, endingBalance: draft.endingBalance, selected, draftId: draft.id, adjustmentId });
+    } catch (error) {
+      if (adjustmentId) store.deleteTxn(adjustmentId);
+      toastError(error);
+      return;
+    }
     store.put('recons', rec);
     toast(`${account.name} reconciled through ${formatDate(draft.statementDate)}`);
     navigate('reconcile');
