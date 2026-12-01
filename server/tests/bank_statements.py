@@ -220,11 +220,66 @@ def run(database):
         audit = sql("""SELECT u.actor,u.reason,u.statement,s.ordinal FROM webos_accounting.statement_undo u
                        JOIN webos_accounting.snapshot s ON s.snapshot=u.result WHERE u.request=%s""",(key,)).fetchall()
         assert audit == [(subject,reason,"checking-june",3)]
+
+        sql("UPDATE webos_teams.member SET role='manager' WHERE business=%s AND subject=%s",(team,subject))
+        source_bytes = b"Synthetic settlement decision for the closed-statement regression."
+        with signed():
+            source, *_ = sql("SELECT * FROM webos_files.accept_file(%s,NULL,%s,%s,NULL)",
+                             (["Reversal source " + str(uuid4()) + ".txt"],source_bytes,
+                              hashlib.sha256(source_bytes).hexdigest())).fetchone()
+        source_project, = sql("""INSERT INTO webos_teams.project(business,owner_subject,item,kind)
+                          VALUES(%s,%s,%s,'reversal-fixture') RETURNING project""",(team,subject,source)).fetchone()
+        route, = sql("""INSERT INTO webos_accounting.route(business,source_project,source_book,
+                          destination,destination_book,starting_ordinal,purpose)
+                        SELECT %s,%s,'fixture',project,'@primary',1,'reversal-fixture' FROM webos_teams.project
+                        WHERE business=%s AND item=%s RETURNING route""",(team,source_project,team,saved[0])).fetchone()
+
+        def emit(kind, day, amount, original=None):
+            return sql("""SELECT webos_accounting.emit(r,%s,1,%s,%s,'USD','Statement reversal fixture',
+                            %s::jsonb,NULL,NULL,%s) FROM webos_accounting.route r WHERE route=%s""",
+                       (kind,kind,day,json.dumps([["checking",amount,""],["meals",-amount,""]]),original,route)).fetchone()[0]
+
+        original = emit("original", "2027-07-01", 13000)
+        original_id = "webos-" + str(original)
+        with signed():
+            posted, = sql("SELECT webos_accounting.deliver(%s,%s)",(team,original)).fetchone()
+            assert posted == f"{saved[0]}.4"
+            current = sql("SELECT * FROM webos_files.file_info(%s)",(path,)).fetchone()
+            closed = json.loads(sql("SELECT webos_accounting.open_native(%s,%s,%s)",(path,*current[:2])).fetchone()[0])
+            closed["backup"]["collections"]["recons"][-1] = statement("open","checking","2027-07-31",8000,21000,[(original_id,13000)])
+            accepted_close = save(closed, current)
+
+        refused_reversal_dates = []
+        for day in ("2027-07-15", "2027-07-31"):
+            try:
+                with db.transaction():
+                    event = emit("reversal",day,-13000,original)
+                    with signed():
+                        sql("SELECT webos_accounting.deliver(%s,%s)",(team,event))
+            except psycopg.Error as exc:
+                assert exc.sqlstate == "WF409" and "open reconciliation date" in str(exc), str(exc)
+                refused_reversal_dates.append(day)
+            else:
+                raise AssertionError("Posted a reversal within the completed statement")
+            with signed():
+                assert sql("SELECT * FROM webos_files.file_info(%s)",(path,)).fetchone() == accepted_close
+
+        reversal = emit("reversal","2027-08-01",-13000,original)
+        with signed():
+            reversal_receipt, = sql("SELECT webos_accounting.deliver(%s,%s)",(team,reversal)).fetchone()
+            assert reversal_receipt == f"{saved[0]}.6"
+            assert sql("SELECT webos_accounting.deliver(%s,%s)",(team,reversal)).fetchone()[0] == reversal_receipt
+            latest = json.loads(sql("SELECT webos_accounting.open_native(%s,%s,6)",(path,saved[0])).fetchone()[0])
+        before, after = (edition["backup"]["collections"] for edition in (closed,latest))
+        assert before["recons"] == after["recons"] and after["txns"][:-1] == before["txns"]
+        assert after["txns"][-1]["reversalOf"] == original_id
         db.rollback()
         print(json.dumps({"historicalEditionsMatched":books[0],"invalidNewClearings":closing_failures,"sourceDocumentCases":len(corpus["cases"]),"signedNativeRoundTrip":True,"statementHeaders":count[0],
                "orderedSelections":count[1],"frozenAmounts":count[2],"rejected":rejected,
                "revisionUnchangedAfterFailures":True,"protectedTransitions":protected,"undo":{
                "acceptedRevision":3,"idempotentRetry":True,"auditRows":len(audit),"otherTransactionsAndStatementsPreserved":True},
+               "reversalDates":{"blocked":refused_reversal_dates,"accepted":"2027-08-01",
+                                "closedStatementPreserved":True,"idempotentRetry":True},
                "testDataRolledBack":True},indent=2))
 
 
