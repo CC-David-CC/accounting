@@ -12,7 +12,7 @@ from uuid import uuid4
 import psycopg
 
 
-def run(database):
+def run(database, *, catalog=False):
     if not database.startswith("webos_qa_"):
         raise ValueError("Select a disposable webos_qa_ database")
     with psycopg.connect(dbname=database) as db:
@@ -28,9 +28,9 @@ def run(database):
             CROSS JOIN webos_files.admission_authority a""").fetchone()
 
         @contextmanager
-        def signed():
+        def signed(role="webos_live_files"):
             with db.transaction():
-                sql("SET LOCAL ROLE webos_live_files")
+                sql(psycopg.sql.SQL("SET LOCAL ROLE {}").format(psycopg.sql.Identifier(role)))
                 assert sql("SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user").fetchone() == (False, False)
                 for name, value in zip(("subject","session","key_x","key_y","tree_epoch","admission_epoch"),
                                        (subject,sid,x,y,tree,admission)):
@@ -72,20 +72,49 @@ def run(database):
                "backup":{"format":"puter-bookkeeping-backup","version":1,"settings":{"currency":"USD"},
                          "collections":collections}}
         path = ["Statement rehearsal " + str(uuid4()) + ".accountingbook"]
+        item = uuid4()
+        title = "Catalog statement rehearsal"
         team = uuid4()
         def revision(row):
             return f"{row[0]}.{row[1]}"
+        def catalog_info(row):
+            project, _, accepted, digest, size = row[:5]
+            return project, int(accepted.split(".")[1]), digest, size
+        def current_info():
+            if catalog:
+                return catalog_info(sql("SELECT * FROM webos_accounting.open_project(%s,NULL)",(item,)).fetchone())
+            return sql("SELECT * FROM webos_files.file_info(%s)",(path,)).fetchone()
+        def open_edition(row):
+            if catalog:
+                opened = sql("SELECT * FROM webos_accounting.open_project(%s,%s)",(item,revision(row))).fetchone()
+                assert catalog_info(opened) == row
+                assert hashlib.sha256(opened[5]).hexdigest() == row[2]
+                return json.loads(opened[5])
+            return json.loads(sql("SELECT webos_accounting.open_native(%s,%s,%s)",(path,*row[:2])).fetchone()[0])
         def save(body, previous=None):
             raw = json.dumps(body).encode()
+            if catalog:
+                return catalog_info(sql("SELECT * FROM webos_accounting.save_project(%s,%s,%s,%s)",
+                                        (item,title,revision(previous) if previous else None,raw)).fetchone())
             return sql("SELECT * FROM webos_files.accept_file(%s,%s,%s,%s,%s)",
                        (path, previous[2] if previous else None, raw, hashlib.sha256(raw).hexdigest(),
                         revision(previous) if previous else None)).fetchone()
         with signed():
             sql("SELECT webos_teams.create_business(%s,'Statement rehearsal')",(team,))
             initial = save(doc)
-            assert not sql("SELECT webos_accounting.statement_bound(%s,%s)",(path,revision(initial))).fetchone()[0]
-            sql("SELECT webos_accounting.bind_book(%s,%s,%s)",(team,path,revision(initial)))
-            assert sql("SELECT webos_accounting.statement_bound(%s,%s)",(path,revision(initial))).fetchone()[0]
+            if catalog:
+                assert save(doc) == initial
+                assert open_edition(initial) == doc
+                assert [item, title, revision(initial)] in [
+                    list(row[:3]) for row in sql("SELECT * FROM webos_accounting.list_projects(NULL)")]
+            else:
+                assert sql("SELECT webos_accounting.statement_bound(%s,%s)",(path,revision(initial))).fetchone()[0]
+                sql("SELECT webos_accounting.bind_book(%s,%s,%s)",(team,path,revision(initial)))
+                assert sql("SELECT webos_accounting.statement_bound(%s,%s)",(path,revision(initial))).fetchone()[0]
+        if catalog:
+            with signed("webos_live_migrator"):
+                sql("SELECT webos_accounting.bind_app_book(%s,%s,%s)",(team,item,revision(initial)))
+        with signed():
             collections["recons"] = records
             closing_failures = []
             def wrong_close(label, edit):
@@ -108,8 +137,7 @@ def run(database):
             wrong_close("clearing a nonposting estimate",lambda c:c["txns"][1].update(type="estimate"))
             saved = save(doc, initial)
             assert saved[1] == 2
-            actual = json.loads(sql("SELECT webos_accounting.open_native(%s,%s,%s)",(path,*saved[:2])).fetchone()[0])
-            assert actual == doc
+            assert open_edition(saved) == doc
         rejected = []
         def denial(name, mutate, previous=saved, state="22023"):
             proposed = deepcopy(doc)
@@ -143,9 +171,8 @@ def run(database):
         denial("same payment in two periods",lambda r:r.append(statement("again","checking","2027-08-31",6500,16500,[("a",10000)])))
         denial("stale revision",lambda r:r[-1].update(endingBalance=1),initial,"WF409")
         with signed():
-            assert sql("SELECT * FROM webos_files.file_info(%s)",(path,)).fetchone() == saved
-            actual = json.loads(sql("SELECT webos_accounting.open_native(%s,%s,%s)",(path,*saved[:2])).fetchone()[0])
-            assert doc == actual
+            assert current_info() == saved
+            assert open_edition(saved) == doc
             for table in ("bank_statement","statement_selection","statement_amount","statement_undo"):
                 assert not sql("""SELECT has_table_privilege(current_user,%s,'SELECT,INSERT,UPDATE,DELETE')""",
                                ("webos_accounting."+table,)).fetchone()[0]
@@ -188,8 +215,9 @@ def run(database):
         key = uuid4()
         reason = "Selected the June transfer before receiving the bank statement"
         def undo(statement="checking-june", expected=None, request=key, note=reason):
-            return sql("SELECT webos_accounting.undo_statement(%s,%s,%s,%s,%s,%s)",
-                       (path, expected or revision(saved), "@primary", statement, note, request)).fetchone()[0]
+            command = "undo_app_statement" if catalog else "undo_statement"
+            return sql(psycopg.sql.SQL("SELECT webos_accounting.{}(%s,%s,%s,%s,%s,%s)").format(psycopg.sql.Identifier(command)),
+                       (item if catalog else path, expected or revision(saved), "@primary", statement, note, request)).fetchone()[0]
         def refuse_undo(label, state, **arguments):
             try:
                 with signed():
@@ -209,7 +237,7 @@ def run(database):
             receipt = undo()
             assert receipt == f"{saved[0]}.3"
             assert undo() == receipt
-            reopened = json.loads(sql("SELECT webos_accounting.open_native(%s,%s,3)",(path,saved[0])).fetchone()[0])
+            reopened = open_edition(current_info())
         refuse_undo("reuse undo key for different reason","WF409",note="Another decision")
         refuse_undo("second undo from stale edition","WF409",request=uuid4())
         sql("UPDATE webos_teams.member SET role='worker' WHERE business=%s AND subject=%s",(team,subject))
@@ -244,8 +272,8 @@ def run(database):
         with signed():
             posted, = sql("SELECT webos_accounting.deliver(%s,%s)",(team,original)).fetchone()
             assert posted == f"{saved[0]}.4"
-            current = sql("SELECT * FROM webos_files.file_info(%s)",(path,)).fetchone()
-            closed = json.loads(sql("SELECT webos_accounting.open_native(%s,%s,%s)",(path,*current[:2])).fetchone()[0])
+            current = current_info()
+            closed = open_edition(current)
             closed["backup"]["collections"]["recons"][-1] = statement("open","checking","2027-07-31",8000,21000,[(original_id,13000)])
             accepted_close = save(closed, current)
 
@@ -262,7 +290,7 @@ def run(database):
             else:
                 raise AssertionError("Posted a reversal within the completed statement")
             with signed():
-                assert sql("SELECT * FROM webos_files.file_info(%s)",(path,)).fetchone() == accepted_close
+                assert current_info() == accepted_close
 
         try:
             with db.transaction():
@@ -276,19 +304,25 @@ def run(database):
         else:
             raise AssertionError("Posted a linked partial refund within the completed statement")
         with signed():
-            assert sql("SELECT * FROM webos_files.file_info(%s)",(path,)).fetchone() == accepted_close
+            assert current_info() == accepted_close
 
         reversal = emit("reversal","2027-08-01",-13000,original)
         with signed():
             reversal_receipt, = sql("SELECT webos_accounting.deliver(%s,%s)",(team,reversal)).fetchone()
             assert reversal_receipt == f"{saved[0]}.6"
             assert sql("SELECT webos_accounting.deliver(%s,%s)",(team,reversal)).fetchone()[0] == reversal_receipt
-            latest = json.loads(sql("SELECT webos_accounting.open_native(%s,%s,6)",(path,saved[0])).fetchone()[0])
+            latest = open_edition(current_info())
         before, after = (edition["backup"]["collections"] for edition in (closed,latest))
         assert before["recons"] == after["recons"] and after["txns"][:-1] == before["txns"]
         assert after["txns"][-1]["reversalOf"] == original_id
+        if catalog:
+            assert sql("""SELECT count(*),count(*) FILTER (WHERE codec='accounting/1-json-1')
+                          FROM webos_files.revision WHERE (subject,id)=(%s,%s)""",(subject,item)).fetchone() == (6,6)
+            assert not sql("SELECT EXISTS(SELECT FROM webos_files.location WHERE (subject,id)=(%s,%s))",
+                           (subject,item)).fetchone()[0]
         db.rollback()
-        print(json.dumps({"historicalEditionsMatched":books[0],"invalidNewClearings":closing_failures,"sourceDocumentCases":len(corpus["cases"]),"signedNativeRoundTrip":True,"statementHeaders":count[0],
+        print(json.dumps({"route":"catalog" if catalog else "My Files",
+               "historicalEditionsMatched":books[0],"invalidNewClearings":closing_failures,"sourceDocumentCases":len(corpus["cases"]),"signedNativeRoundTrip":True,"statementHeaders":count[0],
                "orderedSelections":count[1],"frozenAmounts":count[2],"rejected":rejected,
                "revisionUnchangedAfterFailures":True,"protectedTransitions":protected,"undo":{
                "acceptedRevision":3,"idempotentRetry":True,"auditRows":len(audit),"otherTransactionsAndStatementsPreserved":True},
@@ -298,4 +332,4 @@ def run(database):
 
 
 if __name__ == "__main__":
-    run(sys.argv[1])
+    run(sys.argv[1], catalog="--catalog" in sys.argv[2:])

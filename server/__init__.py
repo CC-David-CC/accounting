@@ -1,7 +1,9 @@
-"""Read the authenticated owner's accepted Accounting book through Files."""
+"""Accounting projects and signed commands for the WebOS gateway."""
 
 
+import base64
 import logging
+import re
 import threading
 import time
 
@@ -10,27 +12,109 @@ from uuid import UUID
 from webos_storage.policy import Denied, exact, parts
 
 
+MAX_PROJECT_BYTES = 32 * 1024 * 1024
+PROJECT_FIELDS = {
+    'project-list': ('after',),
+    'project-open': ('project', 'expectedRevision'),
+    'project-save': ('project', 'title', 'expectedRevision', 'data'),
+}
+
+
+def identifier(value):
+    if not isinstance(value, str) or str(UUID(value)) != value:
+        raise Denied('Expected a canonical identifier')
+    return value
+
+
+def project_revision(project, revision):
+    if not isinstance(revision, str) or not re.fullmatch(re.escape(project) + r'\.[1-9][0-9]{0,18}', revision):
+        raise Denied('Expected the accepted Accounting project revision')
+    return revision
+
+
+def project_receipt(row):
+    project, title, revision, digest, size = row[:5]
+    return {'id': str(project), 'title': title, 'acceptedRevision': revision, 'sha256': digest, 'bytes': size}
+
+
+def project_request(store, principal, request):
+    op = request['operation']
+    exact(request, ('resource', 'operation', *PROJECT_FIELDS[op]))
+    if op == 'project-list':
+        after = request['after']
+        with store.tree(principal) as db:
+            rows = db.execute('SELECT * FROM webos_accounting.list_projects(%s)',
+                              (None if after is None else identifier(after),)).fetchall()
+        return {'projects': [project_receipt(row) for row in rows[:64]],
+                'next': str(rows[63][0]) if len(rows) > 64 else None}
+
+    project = identifier(request['project'])
+    expected = request['expectedRevision']
+    if expected is not None:
+        project_revision(project, expected)
+    if op == 'project-open':
+        with store.tree(principal) as db:
+            row = db.execute('SELECT * FROM webos_accounting.open_project(%s,%s)', (project, expected)).fetchone()
+        return {**project_receipt(row), 'data': base64.b64encode(row[5]).decode('ascii')}
+
+    title, encoded = request['title'], request['data']
+    if not isinstance(title, str) or not 1 <= len(title) <= 120 or title != title.strip():
+        raise Denied('Expected an Accounting project title')
+    if not isinstance(encoded, str) or not 0 < len(encoded) <= 4 * ((MAX_PROJECT_BYTES + 2) // 3):
+        raise Denied('Expected a bounded Accounting project')
+    try:
+        payload = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        raise Denied('Invalid Accounting project encoding') from None
+    with store.mutation(principal) as db:
+        row = db.execute('SELECT * FROM webos_accounting.save_project(%s,%s,%s,%s)',
+                         (project, title, expected, payload)).fetchone()
+    if store.on_project_activity:
+        store.on_project_activity(principal)
+    return project_receipt(row)
+
+
 def dispatch(store, principal, request):
-    exact(request, ('resource','operation','path','revision','book','statement','reason','requestId','dirty'))
-    if request['resource'] != 'accounting' or request['operation'] != 'undo-statement':
+    op = request.get('operation')
+    if request.get('resource') != 'accounting':
         raise Denied('Unknown Accounting operation')
-    path = list(parts(request['path']))
-    if not path or not path[-1].lower().endswith('.accountingbook'):
-        raise Denied('Choose an Accounting project')
+    if op in PROJECT_FIELDS:
+        return project_request(store, principal, request)
+    if op not in ('undo-statement', 'undo-app-statement'):
+        raise Denied('Unknown Accounting operation')
+    catalog = op == 'undo-app-statement'
+    field = 'project' if catalog else 'path'
+    exact(request, ('resource','operation',field,'revision','book','statement','reason','requestId','dirty'))
+    if catalog:
+        target = identifier(request['project'])
+        project_revision(target, request['revision'])
+    else:
+        target = list(parts(request['path']))
+        if not target or not target[-1].lower().endswith('.accountingbook'):
+            raise Denied('Choose an Accounting project')
     if type(request['dirty']) is not bool or any(not isinstance(request[k],str) or not request[k]
         for k in ('revision','book','statement','reason','requestId')):
         raise Denied('Missing statement decision')
     reason = request['reason']
-    if reason != reason.strip() or len(reason)>500 or str(UUID(request['requestId'])) != request['requestId']:
+    if reason != reason.strip() or len(reason)>500:
         raise Denied('Invalid statement decision')
-    with store.tree(principal) as db:
-        bound, = db.execute('SELECT webos_accounting.statement_bound(%s,%s)',(path,request['revision'])).fetchone()
-        if not bound:
-            return {'mode':'local'}
+    identifier(request['requestId'])
+    arguments = (target, request['revision'], request['book'], request['statement'], reason, request['requestId'])
+    if catalog:
         if request['dirty']:
             return {'mode':'save-first'}
-        revision, = db.execute('SELECT webos_accounting.undo_statement(%s,%s,%s,%s,%s,%s)',
-            (path,request['revision'],request['book'],request['statement'],reason,request['requestId'])).fetchone()
+        with store.mutation(principal) as db:
+            revision, = db.execute('SELECT webos_accounting.undo_app_statement(%s,%s,%s,%s,%s,%s)', arguments).fetchone()
+    else:
+        with store.tree(principal) as db:
+            signed, = db.execute('SELECT webos_accounting.statement_bound(%s,%s)', arguments[:2]).fetchone()
+            if not signed:
+                return {'mode':'local'}
+            if request['dirty']:
+                return {'mode':'save-first'}
+            revision, = db.execute('SELECT webos_accounting.undo_statement(%s,%s,%s,%s,%s,%s)', arguments).fetchone()
+    if store.on_project_activity:
+        store.on_project_activity(principal)
     return {'mode':'accepted','acceptedRevision':revision}
 
 

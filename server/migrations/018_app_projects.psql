@@ -1,0 +1,217 @@
+BEGIN;
+
+-- Catalog projects use the existing generated Accounting revisions. The owner,
+-- edition, and write permissions still come from the authenticated Files actor.
+CREATE FUNCTION webos_accounting.list_projects(after_id uuid)
+RETURNS TABLE(id uuid,title text,revision text,digest text,size bigint)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT * FROM webos_files.list_app_projects('accounting/1-json-1',after_id);
+$$;
+
+CREATE FUNCTION webos_accounting.open_project(project_id uuid,expected text)
+RETURNS TABLE(id uuid,title text,revision text,digest text,size bigint,body bytea)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT * FROM webos_files.open_app_project('accounting/1-json-1',project_id,expected);
+$$;
+
+CREATE FUNCTION webos_accounting.save_project(project_id uuid,project_title text,expected text,body bytea)
+RETURNS TABLE(id uuid,title text,revision text,digest text,size bigint)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE saved record;
+BEGIN
+    IF body IS NULL OR octet_length(body) NOT BETWEEN 1 AND 33554432 THEN
+        RAISE EXCEPTION 'Expected an Accounting project of at most 32 MiB' USING ERRCODE='22023';
+    END IF;
+    SELECT * INTO STRICT saved
+    FROM webos_files.save_app_project('accounting/1-json-1',project_id,project_title,expected,body);
+    IF saved.size>33554432 THEN
+        RAISE EXCEPTION 'Generated Accounting project exceeds 32 MiB' USING ERRCODE='22023';
+    END IF;
+    RETURN QUERY SELECT saved.id,saved.title,saved.revision,saved.digest,saved.size;
+END;
+$$;
+
+CREATE FUNCTION webos_accounting.bind_app_book(team uuid,item_id uuid,expected text) RETURNS uuid
+LANGUAGE sql SET search_path=pg_catalog AS $$
+    SELECT webos_teams.bind_app_project(team,item_id,expected,'accounting/1-json-1');
+$$;
+
+-- Both management commands write through the same validators and revision
+-- triggers as an ordinary save. A catalog item has no named Files location.
+CREATE FUNCTION webos_accounting.accept_change(names text[],item_id uuid,ordinal bigint,prior_digest text,
+                                                catalog_title text,doc jsonb) RETURNS bigint
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE expected text:=item_id::text||'.'||ordinal; body bytea:=convert_to(doc::text,'UTF8'); accepted bigint;
+BEGIN
+    IF catalog_title IS NULL THEN
+        SELECT a.ordinal INTO STRICT accepted
+        FROM webos_files.accept_file(names,prior_digest,body,encode(sha256(body),'hex'),expected) a;
+    ELSE
+        SELECT split_part(a.revision,'.',2)::bigint INTO STRICT accepted
+        FROM webos_accounting.save_project(item_id,catalog_title,expected,body) a;
+    END IF;
+    IF accepted<>ordinal+1 THEN
+        RAISE EXCEPTION 'Accounting change requires a new accepted revision';
+    END IF;
+    RETURN accepted;
+END;
+$$;
+
+-- Old untracked named files can still use the editor's local decision.
+-- Any normalized book has immutable completed statements.
+CREATE OR REPLACE FUNCTION webos_accounting.statement_bound(names text[],expected text) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); f record; bound boolean;
+BEGIN
+    IF NOT webos_files.preview_available('accounting') THEN RAISE EXCEPTION 'Accounting preview unavailable' USING ERRCODE='42501'; END IF;
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO STRICT f FROM webos_files.file_info(names);
+    IF split_part(expected,'.',1) IS DISTINCT FROM f.id::text THEN RAISE EXCEPTION 'Accounting file changed' USING ERRCODE='WF409'; END IF;
+    SELECT EXISTS(SELECT FROM webos_accounting.snapshot WHERE (owner_subject,item,ordinal)=(who,f.id,f.ordinal)) INTO bound;
+    IF NOT bound AND expected IS DISTINCT FROM f.id::text||'.'||f.ordinal THEN
+        RAISE EXCEPTION 'Private Accounting file changed' USING ERRCODE='WF409';
+    END IF;
+    RETURN bound;
+END;
+$$;
+
+CREATE FUNCTION webos_accounting.undo_project_statement(names text[],item_id uuid,expected text,location_id text,statement_id text,reason_text text,request_id uuid)
+RETURNS text LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text:=CASE WHEN item_id IS NULL THEN webos_files.actor_for('replace')
+                       ELSE webos_files.require_app_project('accounting/1-json-1','replace') END;
+        f record; p webos_teams.project%ROWTYPE;
+        b webos_accounting.book%ROWTYPE; st webos_accounting.bank_statement%ROWTYPE; receipt record;
+        doc jsonb; keypath text[]; accepted bigint; catalog_title text;
+BEGIN
+    IF NOT webos_files.preview_available('accounting') THEN RAISE EXCEPTION 'Accounting preview unavailable' USING ERRCODE='42501'; END IF;
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF item_id IS NULL THEN
+        SELECT * INTO STRICT f FROM webos_files.file_info(names);
+        IF NOT EXISTS (SELECT FROM webos_accounting.snapshot
+                       WHERE (owner_subject,item,ordinal)=(who,f.id,f.ordinal)) THEN
+            RAISE EXCEPTION 'Accepted Accounting book required' USING ERRCODE='42501';
+        END IF;
+    ELSE
+        SELECT a.* INTO f FROM webos_files.current_app_project a
+        WHERE (a.subject,a.id,a.codec)=(who,item_id,'accounting/1-json-1');
+        IF NOT FOUND THEN RAISE EXCEPTION 'Project unavailable' USING ERRCODE='WF404'; END IF;
+        catalog_title:=f.title;
+    END IF;
+    SELECT * INTO p FROM webos_teams.project WHERE (owner_subject,item,kind)=(who,f.id,'accounting') FOR SHARE;
+    IF FOUND THEN PERFORM webos_teams.manager(p.business); END IF;
+    IF request_id IS NULL OR reason_text IS NULL OR reason_text<>btrim(reason_text) OR length(reason_text) NOT BETWEEN 1 AND 500 THEN
+        RAISE EXCEPTION 'Give a reason for undoing the statement' USING ERRCODE='22023';
+    END IF;
+    SELECT s.item,s.ordinal,k.local_id,u.statement,u.reason,n.ordinal AS accepted INTO receipt
+      FROM webos_accounting.statement_undo u JOIN webos_accounting.book k USING(book)
+      JOIN webos_accounting.snapshot s ON s.snapshot=k.snapshot JOIN webos_accounting.snapshot n ON n.snapshot=u.result
+     WHERE (u.actor,u.request)=(who,request_id);
+    IF FOUND THEN
+        IF (receipt.item,receipt.item::text||'.'||receipt.ordinal,receipt.local_id,receipt.statement,receipt.reason)
+           IS DISTINCT FROM (f.id,expected,location_id,statement_id,reason_text) THEN
+            RAISE EXCEPTION 'Undo request already used for a different decision' USING ERRCODE='WF409';
+        END IF;
+        RETURN f.id::text||'.'||receipt.accepted;
+    END IF;
+    IF expected IS DISTINCT FROM f.id::text||'.'||f.ordinal THEN
+        RAISE EXCEPTION 'Accounting book changed before undo' USING ERRCODE='WF409';
+    END IF;
+    SELECT k.* INTO b FROM webos_accounting.snapshot s JOIN webos_accounting.book k USING(snapshot)
+      WHERE (s.owner_subject,s.item,s.ordinal,k.local_id)=(who,f.id,f.ordinal,location_id);
+    SELECT * INTO st FROM webos_accounting.bank_statement WHERE book=b.book AND id=statement_id AND status='done';
+    IF NOT FOUND OR EXISTS (SELECT FROM webos_accounting.bank_statement t
+          WHERE (t.book,t.account,t.status)=(b.book,st.account,'done') AND t.statement_day>st.statement_day) THEN
+        RAISE EXCEPTION 'Only the latest completed statement on this account can be undone' USING ERRCODE='WF409';
+    END IF;
+    doc:=webos_accounting.export_snapshot(b.snapshot);
+    keypath:=CASE WHEN b.position=1 THEN ARRAY['backup','collections','recons']
+        ELSE ARRAY['books',(b.position-2)::text,'document','backup','collections','recons'] END;
+    doc:=jsonb_set(doc,keypath,(SELECT coalesce(jsonb_agg(v ORDER BY n),'[]')
+        FROM jsonb_array_elements(doc#>keypath) WITH ORDINALITY x(v,n) WHERE v->>'id'<>statement_id));
+    INSERT INTO webos_accounting.statement_undo(book,statement,actor,request,reason) VALUES(b.book,st.id,who,request_id,reason_text);
+    accepted:=webos_accounting.accept_change(names,f.id,f.ordinal,f.digest,catalog_title,doc);
+    UPDATE webos_accounting.statement_undo SET result=(SELECT snapshot FROM webos_accounting.snapshot
+        WHERE (owner_subject,item,ordinal)=(who,f.id,accepted)) WHERE (book,statement)=(b.book,st.id);
+    IF NOT EXISTS (SELECT FROM webos_accounting.statement_undo WHERE book=b.book AND statement=st.id AND result IS NOT NULL)
+    THEN RAISE EXCEPTION 'Undo did not produce an accepted Accounting revision'; END IF;
+    RETURN f.id::text||'.'||accepted;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION webos_accounting.undo_statement(names text[],expected text,location_id text,
+    statement_id text,reason_text text,request_id uuid) RETURNS text
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_accounting.undo_project_statement(names,NULL,expected,location_id,statement_id,reason_text,request_id);
+$$;
+
+CREATE FUNCTION webos_accounting.undo_app_statement(item_id uuid,expected text,location_id text,
+    statement_id text,reason_text text,request_id uuid) RETURNS text
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_accounting.undo_project_statement(NULL,item_id,expected,location_id,statement_id,reason_text,request_id);
+$$;
+
+CREATE OR REPLACE FUNCTION webos_accounting.deliver(team uuid, wanted uuid) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.manager(team); r webos_accounting.route; e webos_accounting.event; p webos_teams.project;
+    d webos_accounting.delivery; f record; accepted bigint; catalog_title text; b webos_accounting.book; doc jsonb; j jsonb; path text[]; field text[];
+BEGIN
+    IF NOT webos_files.preview_available('accounting') THEN RAISE EXCEPTION 'Accounting preview unavailable' USING ERRCODE='42501'; END IF;
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT ev.* INTO e FROM webos_accounting.event ev JOIN webos_accounting.route ch ON ch.route=ev.route
+      WHERE ev.event=wanted AND ch.business=team;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Event unavailable' USING ERRCODE='42501'; END IF;
+    SELECT * INTO STRICT r FROM webos_accounting.route WHERE route=e.route;
+    SELECT * INTO STRICT p FROM webos_teams.project WHERE (business,project,kind)=(team,r.destination,'accounting');
+    IF p.owner_subject<>who THEN RAISE EXCEPTION 'Destination owner required' USING ERRCODE='42501'; END IF;
+    SELECT * INTO d FROM webos_accounting.delivery WHERE event=wanted;
+    IF FOUND THEN RETURN d.item::text||'.'||d.ordinal; END IF;
+    IF e.reverses IS NOT NULL AND NOT EXISTS(SELECT FROM webos_accounting.delivery WHERE event=e.reverses)
+      THEN RAISE EXCEPTION 'Original journal is pending' USING ERRCODE='WF409'; END IF;
+    SELECT a.* INTO f FROM webos_files.current_app_project a
+      WHERE (a.subject,a.id,a.codec)=(who,p.item,'accounting/1-json-1');
+    IF FOUND THEN
+        catalog_title:=f.title;
+    ELSE
+        WITH RECURSIVE names(id,parent,path) AS (
+            SELECT l.id,l.parent,ARRAY[l.name] FROM webos_files.location l WHERE (l.subject,l.id)=(who,p.item)
+            UNION ALL SELECT l.id,l.parent,l.name||n.path FROM webos_files.location l JOIN names n ON n.parent=l.id WHERE l.subject=who
+        ) SELECT names.path INTO STRICT path FROM names WHERE parent IS NULL;
+        SELECT * INTO STRICT f FROM webos_files.file_info(path);
+    END IF;
+    SELECT k.* INTO b FROM webos_accounting.snapshot s JOIN webos_accounting.book k USING(snapshot)
+      WHERE (s.owner_subject,s.item,s.ordinal,k.local_id)=(who,p.item,f.ordinal,r.destination_book);
+    IF NOT FOUND OR coalesce(b.backup_header#>>'{settings,currency}','USD')<>e.currency THEN
+        RAISE EXCEPTION 'Destination book or currency changed' USING ERRCODE='WF409'; END IF;
+    IF coalesce(b.backup_header#>>'{settings,closeDate}','')>=e.day::text THEN
+        RAISE EXCEPTION 'Destination period is closed' USING ERRCODE='WF409'; END IF;
+    IF EXISTS(SELECT FROM webos_accounting.event_line l WHERE l.event=wanted AND NOT EXISTS(
+       SELECT FROM webos_accounting.record a WHERE (a.book,a.collection,a.id)=(b.book,'accounts',l.account)
+         AND coalesce((a.fields->>'active')::boolean,true))) THEN
+        RAISE EXCEPTION 'Mapped account is unavailable' USING ERRCODE='WF409'; END IF;
+    IF NOT webos_accounting.correction_window_open(b.book,e.day,e.reverses) OR EXISTS(
+        SELECT FROM webos_accounting.prerequisite dependency WHERE dependency.event=wanted AND dependency.guard_reconciliation
+          AND NOT webos_accounting.correction_window_open(b.book,e.day,dependency.required)) THEN
+        RAISE EXCEPTION 'Correction requires an open reconciliation date' USING ERRCODE='WF409';
+    END IF;
+    j:=webos_accounting.journal_for(e);
+    IF EXISTS(SELECT FROM webos_accounting.record WHERE (book,collection,id)=(b.book,'txns',j->>'id')) THEN
+        RAISE EXCEPTION 'Destination journal ID occupied' USING ERRCODE='WF409'; END IF;
+    doc:=webos_accounting.export_snapshot(b.snapshot);
+    field:=ARRAY['backup','collections','txns'];
+    IF b.position>1 THEN field:=ARRAY['books',(b.position-2)::text,'document']||field; END IF;
+    doc:=jsonb_set(doc,field,(doc#>field)||jsonb_build_array(j));
+    accepted:=webos_accounting.accept_change(path,p.item,f.ordinal,f.digest,catalog_title,doc);
+    INSERT INTO webos_accounting.delivery VALUES(wanted,who,p.item,accepted);
+    RETURN p.item::text||'.'||accepted;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION webos_accounting.list_projects(uuid),webos_accounting.open_project(uuid,text),
+    webos_accounting.save_project(uuid,text,text,bytea),webos_accounting.bind_app_book(uuid,uuid,text),
+    webos_accounting.accept_change(text[],uuid,bigint,text,text,jsonb),
+    webos_accounting.undo_project_statement(text[],uuid,text,text,text,text,uuid),
+    webos_accounting.undo_app_statement(uuid,text,text,text,text,uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_accounting.list_projects(uuid),webos_accounting.open_project(uuid,text),
+    webos_accounting.save_project(uuid,text,text,bytea),
+    webos_accounting.undo_app_statement(uuid,text,text,text,text,uuid) TO :"files_role";
+COMMIT;

@@ -65,7 +65,8 @@ function openBook(profile, document, codec, currency = 'USD') {
     store.createCompany({name: profile?.name || 'My Company', currency});
     if (profile) store.saveSettings({timeZone: profile.timeZone});
   }
-  return {profile, store, workspace: documentWorkspace(blobs)};
+  const exportedAt = document ? document.backup.exportedAt : new Date().toISOString();
+  return {profile, store, exportedAt, workspace: documentWorkspace(blobs)};
 }
 
 window.prepareWebOSProject = async (doc, identity, codec) => {
@@ -117,9 +118,10 @@ window.prepareWebOSProject = async (doc, identity, codec) => {
       }, save}));
     },
     async snapshot() {
-      const [primary, ...extra] = await Promise.all(books.map(async ({profile, store, workspace}) => {
+      const [primary, ...extra] = await Promise.all(books.map(async ({profile, store, exportedAt, workspace}) => {
         validateBook(store);
-        const backup = structuredClone(exportBackup(store));
+        const backup = structuredClone(exportBackup(store, exportedAt));
+        if (exportedAt === undefined) delete backup.exportedAt;
         const {refs} = inspect(backup);
         const files = await codec.pack(refs, (path) => workspace.read(path));
         return {profile, document: {backup, files}};

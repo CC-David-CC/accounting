@@ -9,10 +9,10 @@ import { ACCOUNT_TYPES } from './accounts.js';
 
 export const BACKUP_FORMAT = 'puter-bookkeeping-backup';
 
-export function exportBackup(store) {
+export function exportBackup(store, exportedAt = new Date().toISOString()) {
   const collections = {};
   for (const name of Object.keys(COLLECTIONS)) collections[name] = [...store[name].values()];
-  return { format: BACKUP_FORMAT, version: 1, exportedAt: new Date().toISOString(), settings: store.settings, collections };
+  return { format: BACKUP_FORMAT, version: 1, exportedAt, settings: store.settings, collections };
 }
 
 /** Throws with a readable message when the backup cannot be restored. */
