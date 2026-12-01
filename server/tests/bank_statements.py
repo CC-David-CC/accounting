@@ -264,6 +264,20 @@ def run(database):
             with signed():
                 assert sql("SELECT * FROM webos_files.file_info(%s)",(path,)).fetchone() == accepted_close
 
+        try:
+            with db.transaction():
+                partial = emit("partial-refund","2027-07-31",-2500)
+                sql("INSERT INTO webos_accounting.prerequisite(event,required,guard_reconciliation) VALUES(%s,%s,true)",
+                    (partial,original))
+                with signed():
+                    sql("SELECT webos_accounting.deliver(%s,%s)",(team,partial))
+        except psycopg.Error as exc:
+            assert exc.sqlstate == "WF409" and "open reconciliation date" in str(exc), str(exc)
+        else:
+            raise AssertionError("Posted a linked partial refund within the completed statement")
+        with signed():
+            assert sql("SELECT * FROM webos_files.file_info(%s)",(path,)).fetchone() == accepted_close
+
         reversal = emit("reversal","2027-08-01",-13000,original)
         with signed():
             reversal_receipt, = sql("SELECT webos_accounting.deliver(%s,%s)",(team,reversal)).fetchone()
@@ -278,7 +292,7 @@ def run(database):
                "orderedSelections":count[1],"frozenAmounts":count[2],"rejected":rejected,
                "revisionUnchangedAfterFailures":True,"protectedTransitions":protected,"undo":{
                "acceptedRevision":3,"idempotentRetry":True,"auditRows":len(audit),"otherTransactionsAndStatementsPreserved":True},
-               "reversalDates":{"blocked":refused_reversal_dates,"accepted":"2027-08-01",
+               "reversalDates":{"blocked":refused_reversal_dates,"partialRefundBlocked":"2027-07-31","accepted":"2027-08-01",
                                 "closedStatementPreserved":True,"idempotentRetry":True},
                "testDataRolledBack":True},indent=2))
 

@@ -12,6 +12,8 @@ The regression test runs on a disposable restore containing an enrolled Accounti
 
 Migration 016 checks a linked reversal against the current book's typed statement and selection records. If a completed statement includes the original journal, the reversal must be dated after that statement. The signed regression checks dates before, on and after the close and verifies the finished statement and the original journal survive an accepted reversal and a retry.
 
+Migration 017 extends that same date check to explicitly designated correction prerequisites. A partial Point of Sale refund references its original journal without consuming the one full reversal available for a journal. Accounting checks the current statement when it delivers the refund, including when delivery resumes after a statement has closed. The Point of Sale adapter also calls the check before accepting a refund or void. Other prerequisite links retain their usual delivery order.
+
 ## Generated Accounting editions
 
 Migration 015 registers `.accountingbook` with the existing generated Files interface. New browser saves, signed statement undo and incoming journals write directly into the Accounting project relations. My files renders those records on demand. The Files revision keeps its accepted checksum and length. Earlier byte-backed editions remain downloadable with their earlier bytes and digests. The migration keeps the snapshot-to-Files reference and defers its check until the transaction commits, allowing the gateway to prove a lossless export before accepting the new file revision. The previous journal and statement validations still apply.
