@@ -17,3 +17,9 @@ Migration 017 extends that same date check to explicitly designated correction p
 ## Generated Accounting editions
 
 Migration 015 registers `.accountingbook` with the existing generated Files interface. New browser saves, signed statement undo and incoming journals write directly into the Accounting project relations. My files renders those records on demand. The Files revision keeps its accepted checksum and length. Earlier byte-backed editions remain downloadable with their earlier bytes and digests. The migration keeps the snapshot-to-Files reference and defers its check until the transaction commits, allowing the gateway to prove a lossless export before accepting the new file revision. The previous journal and statement validations still apply.
+
+## Retired Accounting projects
+
+Migration 020 retains the exact accepted editions where posted evidence changes, both sides of a statement undo, and every accepted posting receipt. Unissued drafts, unused routing configuration and unreferenced attachment bytes can be removed. An internal posting route grants no access to the retired book.
+
+The retirement transaction and the posting producer lock the same destination account row. When an exhausted destination owner has an undelivered posting, renewal defers retirement so that owner can still finish the posting under the existing authority. After final retirement, a producer using that route receives a conflict. Routes that remain blocked because the authorized owner is unavailable still need an operator resolution workflow.

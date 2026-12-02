@@ -1,5 +1,6 @@
 """Rehearse native statement saves on a disposable PostgreSQL restore with an enrolled account."""
 import hashlib
+import base64
 import json
 import secrets
 import sys
@@ -12,29 +13,56 @@ from uuid import uuid4
 import psycopg
 
 
-def run(database, *, catalog=False):
-    if not database.startswith("webos_qa_"):
+def run(database, *, catalog=False, retirement=False, migration=None, corpus=None):
+    if retirement:
+        expected,count = ('webos_qa_retired_invoicing_package01',235) if migration else ('webos_qa_retired_accounting_package01',236)
+        if database!=expected:
+            raise ValueError('Use the isolated Accounting retirement restore')
+    elif not database.startswith("webos_qa_"):
         raise ValueError("Select a disposable webos_qa_ database")
     with psycopg.connect(dbname=database) as db:
         sql = db.execute
-        subject, = sql("""SELECT p.subject FROM webos_files.app_preview p
-            JOIN webos_teams.enrolled USING(subject) JOIN webos_identity.account USING(subject)
-            WHERE p.app='accounting' AND NOT disabled ORDER BY p.subject LIMIT 1""").fetchone()
-        sid, x, y = str(uuid4()), secrets.token_urlsafe(32), secrets.token_urlsafe(32)
-        sql("""INSERT INTO webos_identity.registered_session(token_digest,sid,subject,account_generation,deadline,key_x,key_y)
-            SELECT %s,%s,subject,generation,%s,%s,%s FROM webos_identity.account WHERE subject=%s""",
-            (secrets.token_urlsafe(32), sid, int(time.time()) + 300, x, y, subject))
+        sql("SET LOCAL statement_timeout='65s'")
+        if retirement:
+            assert sql('SELECT count(*) FROM webos_release.migration').fetchone()==(count,)
+            if migration:
+                sql('SET LOCAL ROLE webos_live_migrator')
+                sql(migration)
+                sql('RESET ROLE')
+
+        def identity(subject=None):
+            if subject is None:
+                subject='user:'+str(uuid4())
+                sql('INSERT INTO webos_identity.account(subject,username,password_hash,created) VALUES(%s,%s,%s,1)',
+                    (subject,'qaacct'+uuid4().hex[:12],'unusable'))
+            sid, x, y = str(uuid4()), secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+            sql("""INSERT INTO webos_identity.registered_session(token_digest,sid,subject,account_generation,deadline,key_x,key_y)
+                SELECT %s,%s,subject,generation,%s,%s,%s FROM webos_identity.account WHERE subject=%s""",
+                (secrets.token_urlsafe(32), sid, int(time.time()) + 900, x, y, subject))
+            return subject,sid,x,y
+
+        if retirement:
+            owner=identity()
+            producer=identity()
+        else:
+            subject, = sql("""SELECT p.subject FROM webos_files.app_preview p
+                JOIN webos_teams.enrolled USING(subject) JOIN webos_identity.account USING(subject)
+                WHERE p.app='accounting' AND NOT disabled ORDER BY p.subject LIMIT 1""").fetchone()
+            owner=identity(subject)
+        subject=owner[0]
         tree, admission = sql("""SELECT t.epoch::text,a.epoch::text FROM webos_files.tree_authority t
             CROSS JOIN webos_files.admission_authority a""").fetchone()
 
         @contextmanager
-        def signed(role="webos_live_files"):
+        def signed(role="webos_live_files", principal=owner, ready=True):
             with db.transaction():
                 sql(psycopg.sql.SQL("SET LOCAL ROLE {}").format(psycopg.sql.Identifier(role)))
                 assert sql("SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user").fetchone() == (False, False)
                 for name, value in zip(("subject","session","key_x","key_y","tree_epoch","admission_epoch"),
-                                       (subject,sid,x,y,tree,admission)):
+                                       (*principal,tree,admission),strict=True):
                     sql("SELECT set_config(%s,%s,true)", ("webos_files." + name, value))
+                if retirement and ready and role=='webos_live_files' and sql('SELECT webos_files.open_home()').fetchone()==('pending',):
+                    sql("SELECT webos_files.finish_tree_home(ARRAY['Documents'])")
                 yield
                 sql("RESET ROLE")
 
@@ -45,7 +73,8 @@ def run(database, *, catalog=False):
         collections = {k: [] for k in sql("SELECT webos_accounting.collections()").fetchone()[0]}
         collections["accounts"] = [{"id": k, "type": t} for k,t in [
             ("checking","bank"),("savings","bank"),("card","creditCard"),("meals","expense")]]
-        corpus = json.loads(Path(__file__).with_name("statement-postings.json").read_text())
+        if corpus is None:
+            corpus = json.loads(Path(__file__).with_name("statement-postings.json").read_text())
         collections["accounts"].extend({"id":v,"role":k,"type":"income"} for k,v in corpus["roles"].items())
         collections["accounts"].append({"id":"income-saved","type":"income"})
         collections["items"] = corpus["items"]
@@ -71,6 +100,11 @@ def run(database, *, catalog=False):
         doc = {"app":"accounting","version":1,"projectId":str(uuid4()),
                "backup":{"format":"puter-bookkeeping-backup","version":1,"settings":{"currency":"USD"},
                          "collections":collections}}
+        if retirement:
+            evidence=('Original statement evidence '+uuid4().hex).encode()
+            attachment='attachments/a/Statement evidence.txt'
+            txns[0]['attachments']=[{'name':'Statement evidence.txt','path':attachment,'size':len(evidence),'type':'text/plain'}]
+            doc['files']={attachment:base64.b64encode(evidence).decode()}
         path = ["Statement rehearsal " + str(uuid4()) + ".accountingbook"]
         item = uuid4()
         title = "Catalog statement rehearsal"
@@ -237,7 +271,8 @@ def run(database, *, catalog=False):
             receipt = undo()
             assert receipt == f"{saved[0]}.3"
             assert undo() == receipt
-            reopened = open_edition(current_info())
+            undo_edition = current_info()
+            reopened = open_edition(undo_edition)
         refuse_undo("reuse undo key for different reason","WF409",note="Another decision")
         refuse_undo("second undo from stale edition","WF409",request=uuid4())
         sql("UPDATE webos_teams.member SET role='worker' WHERE business=%s AND subject=%s",(team,subject))
@@ -251,12 +286,12 @@ def run(database, *, catalog=False):
 
         sql("UPDATE webos_teams.member SET role='manager' WHERE business=%s AND subject=%s",(team,subject))
         source_bytes = b"Synthetic settlement decision for the closed-statement regression."
-        with signed():
+        with signed(principal=producer if retirement else owner):
             source, *_ = sql("SELECT * FROM webos_files.accept_file(%s,NULL,%s,%s,NULL)",
                              (["Reversal source " + str(uuid4()) + ".txt"],source_bytes,
                               hashlib.sha256(source_bytes).hexdigest())).fetchone()
         source_project, = sql("""INSERT INTO webos_teams.project(business,owner_subject,item,kind)
-                          VALUES(%s,%s,%s,'reversal-fixture') RETURNING project""",(team,subject,source)).fetchone()
+                          VALUES(%s,%s,%s,'reversal-fixture') RETURNING project""",(team,producer[0] if retirement else subject,source)).fetchone()
         route, = sql("""INSERT INTO webos_accounting.route(business,source_project,source_book,
                           destination,destination_book,starting_ordinal,purpose)
                         SELECT %s,%s,'fixture',project,'@primary',1,'reversal-fixture' FROM webos_teams.project
@@ -311,7 +346,8 @@ def run(database, *, catalog=False):
             reversal_receipt, = sql("SELECT webos_accounting.deliver(%s,%s)",(team,reversal)).fetchone()
             assert reversal_receipt == f"{saved[0]}.6"
             assert sql("SELECT webos_accounting.deliver(%s,%s)",(team,reversal)).fetchone()[0] == reversal_receipt
-            latest = open_edition(current_info())
+            reversed_edition = current_info()
+            latest = open_edition(reversed_edition)
         before, after = (edition["backup"]["collections"] for edition in (closed,latest))
         assert before["recons"] == after["recons"] and after["txns"][:-1] == before["txns"]
         assert after["txns"][-1]["reversalOf"] == original_id
@@ -320,15 +356,149 @@ def run(database, *, catalog=False):
                           FROM webos_files.revision WHERE (subject,id)=(%s,%s)""",(subject,item)).fetchone() == (6,6)
             assert not sql("SELECT EXISTS(SELECT FROM webos_files.location WHERE (subject,id)=(%s,%s))",
                            (subject,item)).fetchone()[0]
+        retirement_checks=[]
+        if retirement:
+            def one(query,*args):
+                return sql(query,args).fetchone()[0]
+
+            def check(label,result):
+                assert result,label
+                retirement_checks.append(label)
+
+            def reject(label,state,action):
+                try:
+                    with db.transaction():
+                        action()
+                except psycopg.Error as exc:
+                    assert exc.sqlstate==state,(label,str(exc))
+                else:
+                    raise AssertionError(label)
+                retirement_checks.append(label)
+
+            def renewal(query,*args):
+                with db.transaction():
+                    sql('SET LOCAL ROLE webos_live_renewal')
+                    assert sql('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()==(False,False)
+                    result=one(query,*args)
+                    sql('RESET ROLE')
+                    return result
+
+            def ordinals(row):
+                return [r[0] for r in sql('SELECT ordinal FROM webos_files.revision WHERE (subject,id)=(%s,%s) ORDER BY ordinal',
+                                           (subject,row[0]))]
+
+            def checked_revision(row):
+                body=one('SELECT webos_files.revision_bytes(%s,%s,%s)',subject,*row[:2])
+                assert (hashlib.sha256(body).hexdigest(),len(body))==row[2:4],row
+                return json.loads(body)
+
+            def due():
+                return renewal('SELECT webos_credit.process_due(%s,%s)',subject,deadline)
+
+            def purge():
+                return renewal('SELECT webos_credit.purge_retired_files(%s)',subject)
+
+            with signed():
+                current_path,current_item=path,item
+                private=deepcopy(latest)
+                raw=('Draft estimate attachment '+uuid4().hex).encode()
+                draft_file='attachments/estimate-draft/Draft.txt'
+                private['files'][draft_file]=base64.b64encode(raw).decode()
+                private['backup']['collections']['txns'].append({
+                    'id':'estimate-draft','type':'estimate','date':'2027-08-02','lines':[],
+                    'attachments':[{'name':'Draft.txt','path':draft_file,'size':len(raw),'type':'text/plain'}]})
+                abandoned=save(private,reversed_edition)
+                cleaned=save(latest,abandoned)
+                path,item=['Unused Accounting destination.accountingbook'],uuid4()
+                empty=deepcopy(doc)
+                empty['projectId']=str(uuid4())
+                empty['files']={}
+                empty['backup']['collections']['txns']=[]
+                empty['backup']['collections']['recons']=[records[-1]]
+                unused=save(empty)
+                if not catalog:
+                    unused_project=one('SELECT webos_accounting.bind_book(%s,%s,%s)',team,path,revision(unused))
+                reject('Files runtime cannot delete private Accounting editions','42501',lambda:one(
+                    'SELECT webos_accounting.purge_private_project(%s,%s)',subject,unused[0]))
+            if catalog:
+                with signed('webos_live_migrator'):
+                    unused_project=one('SELECT webos_accounting.bind_app_book(%s,%s,%s)',team,item,revision(unused))
+            path,item=current_path,current_item
+            dormant_route=one("""INSERT INTO webos_accounting.route(business,source_project,source_book,
+                destination,destination_book,starting_ordinal,purpose) VALUES(%s,%s,'dormant',%s,'@primary',1,'reversal-fixture') RETURNING route""",
+                team,source_project,unused_project)
+            sql('INSERT INTO webos_accounting.account_mapping VALUES(%s,%s,%s)',(dormant_route,'bank','checking'))
+            reject('Renewal cannot purge an active Accounting destination','42501',purge)
+
+            pending=emit('later-posting','2027-08-15',1000)
+            one('SELECT webos_credit.finish_signup(%s)',subject)
+            charge=str(uuid4())
+            one("SELECT webos_ledger.reserve_charge(%s,%s,9801,'Synthetic prior charge')",charge,subject)
+            one("SELECT webos_ledger.finish_charge(%s,%s,'posted')",charge,subject)
+            deadline=one('UPDATE webos_credit.account_lifetime SET paid_through='
+                         'floor(extract(epoch FROM clock_timestamp()))-60 WHERE subject=%s RETURNING paid_through',subject)
+            check('A pending posting from another owner defers retirement of the Accounting destination',due()=='deferred'
+                  and not one('SELECT disabled FROM webos_identity.account WHERE subject=%s',subject))
+            with signed(principal=producer):
+                reject('Source owner cannot post into the destination owner’s book','42501',lambda:one(
+                    'SELECT webos_accounting.deliver(%s,%s)',team,pending))
+            with signed():
+                delivered=one('SELECT webos_accounting.deliver(%s,%s)',team,pending)
+                assert one('SELECT webos_accounting.deliver(%s,%s)',team,pending)==delivered
+                delivered_edition=current_info()
+                check('The original destination manager posts the pending event exactly once',delivered==revision(delivered_edition))
+            check('Retirement succeeds after pending delivery and remains idempotent',due()=='retiring' and due()=='skipped')
+            reject('A producer cannot enqueue work for the retired Accounting destination','WF409',lambda:emit('after-expiry','2027-08-16',2000))
+            check('The internal posting route did not expose an archive of the entire book',not one(
+                  "SELECT EXISTS(SELECT FROM webos_teams.retired_project_entry WHERE subject=%s AND kind='accounting')",subject))
+            swept=purge()
+            assert (swept['removed'],swept['preserved'],swept['deferred'])==(1,1,0),swept
+            sql('SET CONSTRAINTS ALL IMMEDIATE')
+            history=(initial,saved,undo_edition,current,accepted_close,reversed_edition,delivered_edition)
+            retained_ordinals=ordinals(delivered_edition)
+            check('Only financial transitions and posting receipts keep their editions',retained_ordinals==[r[1] for r in history]
+                  and abandoned[1] not in retained_ordinals and cleaned[1] not in retained_ordinals)
+            for row in history:
+                checked_revision(row)
+            retirement_checks.append('Every retained Accounting edition reconstructs its exact accepted bytes')
+            frozen=checked_revision(accepted_close)['backup']['collections']['recons'][-1]
+            check('The closed statement keeps the exact USD 210 balance and signed transfer selection',
+                  frozen['endingBalance']==21000 and frozen['amounts']=={original_id:13000})
+            check('The undo still identifies the original closed statement, signer and accepted result',
+                  one('SELECT count(*) FROM webos_accounting.statement_undo u JOIN webos_accounting.snapshot s ON s.snapshot=u.result '
+                      'WHERE u.request=%s AND u.actor=%s AND u.reason=%s AND s.ordinal=3',key,subject,reason)==1)
+            check('Original, reversal and later delivery receipts retain their exact destination ordinals',sql(
+                  'SELECT event,ordinal FROM webos_accounting.delivery WHERE event IN (%s,%s,%s) ORDER BY ordinal',
+                  (original,reversal,pending)).fetchall()==[(original,current[1]),(reversal,reversed_edition[1]),(pending,delivered_edition[1])])
+            check('Private unused draft book and route mapping are removed',not ordinals(unused)
+                  and not one('SELECT EXISTS(SELECT FROM webos_accounting.route WHERE route=%s)',dormant_route)
+                  and not one('SELECT EXISTS(SELECT FROM webos_accounting.account_mapping WHERE route=%s)',dormant_route))
+            check('All retained original bytes still match after cleanup',
+                  one('SELECT bytes FROM webos_files.content WHERE digest=%s',hashlib.sha256(evidence).hexdigest())==evidence)
+            check('Unreferenced draft attachment bytes are removed',
+                  not one('SELECT EXISTS(SELECT FROM webos_files.content WHERE digest=%s)',hashlib.sha256(raw).hexdigest()))
+            check('Repeated cleanup leaves the same evidence',purge()==dict(
+                removed=0,directories=0,content=0,preserved=swept['preserved'],deferred=0))
+            with signed(principal=producer):
+                if catalog:
+                    reject('Another account cannot reopen a retained private book','WF404',lambda:open_edition(saved))
+                else:
+                    check('Another account cannot reopen a retained private book',
+                          one('SELECT webos_accounting.open_native(%s,%s,%s)',path,*saved[:2]) is None)
+            with signed(ready=False):
+                reject('Former owner’s signed session cannot reopen Files or undo a statement','42501',lambda:undo())
         db.rollback()
-        print(json.dumps({"route":"catalog" if catalog else "My Files",
+        result={"route":"catalog" if catalog else "My Files",
                "historicalEditionsMatched":books[0],"invalidNewClearings":closing_failures,"sourceDocumentCases":len(corpus["cases"]),"signedNativeRoundTrip":True,"statementHeaders":count[0],
                "orderedSelections":count[1],"frozenAmounts":count[2],"rejected":rejected,
                "revisionUnchangedAfterFailures":True,"protectedTransitions":protected,"undo":{
                "acceptedRevision":3,"idempotentRetry":True,"auditRows":len(audit),"otherTransactionsAndStatementsPreserved":True},
                "reversalDates":{"blocked":refused_reversal_dates,"partialRefundBlocked":"2027-07-31","accepted":"2027-08-01",
                                 "closedStatementPreserved":True,"idempotentRetry":True},
-               "testDataRolledBack":True},indent=2))
+               "testDataRolledBack":True}
+        if retirement:
+            return dict(result,retirementChecks=retirement_checks,count=len(retirement_checks))
+        print(json.dumps(result,indent=2))
 
 
 if __name__ == "__main__":
