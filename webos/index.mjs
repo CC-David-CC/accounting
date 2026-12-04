@@ -1,4 +1,5 @@
 import {createAppProjectStore, mountBinaryStudio} from './binary-studio.mjs';
+import {installBusinessBooks} from './business-books.mjs';
 import manifest from './app.json' with {type:'json'};
 
 const projectStore = createAppProjectStore({resource:'accounting', name:manifest.name, maxBytes:32 * 1024 * 1024});
@@ -15,8 +16,9 @@ async function undoStatement({files, path, project, acceptedRevision, dirty}, {b
 }
 
 export function mount(host) {
-  return mountBinaryStudio(host, {
+  const studio = mountBinaryStudio(host, {
     name:manifest.name, extension:manifest.extension, openExtensions:[manifest.extension],
     browserSession:true, scopedStorage:true, projectStore, savedProjectCommand:undoStatement,
   });
+  return installBusinessBooks(studio,host,'accounting');
 }
