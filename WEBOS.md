@@ -6,7 +6,7 @@ The .accountingbook file holds the native puter-bookkeeping-backup and all refer
 
 ## Physical phone replay
 
-1. In Office → Accounting, tap Create → Journal entry. Choose Checking and Opening Balances on separate lines. Enter 125.00 as a debit and 125.00 as a credit, add a description and test attachment, and save and close.
+1. In Management → Finance & Sales → Accounting, tap Create → Journal entry. Choose Checking and Opening Balances on separate lines. Enter 125.00 as a debit and 125.00 as a credit, add a description and test attachment, and save and close.
 2. Use Location books to name the primary book and add a Tokyo book with its own time zone and currency. Check both totals in Journal. Save as Review.accountingbook. After a fresh sign-in reopen from My files and check both totals, open the entry and verify the attachment. Finish a Checking statement using the same ending balance. Reopen the original entry and use More to post a dated correction, then reverse the correction. Check the Checking register, trial balance, and unchanged statement history.
 3. With a balanced edit pending, try Save as at a separate occupied name. Verify the remote file and the local edit survive, then save and reopen the original.
 4. In Anon create and reopen a different balanced journal in the temporary Files. Verify a fresh guest cannot see the prior guest file or the owner's book.
