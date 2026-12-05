@@ -22,5 +22,18 @@ export function mount(host) {
     browserSession:true, scopedStorage:true, projectStore, branchApp:manifest.id, savedProjectCommand:undoStatement,
   });
   installTownBudgets(studio,host);
+  if (host.session().public.kind==='registered') {
+    const controller = new AbortController(), dispose = studio.dispose;
+    studio.dispose = () => { controller.abort(); dispose(); };
+    studio.ready.then(async () => {
+      const context = await host.storage.workspaceFileContext();
+      if (!context.valid() || controller.signal.aborted) return;
+      const {installProcurementTenders} = await import('./procurement-tenders.mjs');
+      installProcurementTenders(studio,context,controller.signal,manifest.id);
+    }).catch(error => {
+      if (!controller.signal.aborted && ![403,404].includes(error.status))
+        console.warn('Procurement tenders unavailable.',error.message);
+    });
+  }
   return installBusinessBooks(studio,host,'accounting');
 }

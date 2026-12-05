@@ -1,0 +1,704 @@
+BEGIN;
+
+CREATE TABLE webos_accounting.tender (
+    id uuid PRIMARY KEY,
+    business uuid NOT NULL REFERENCES webos_business.workspace,
+    buyer text NOT NULL REFERENCES webos_identity.subject,
+    evaluator text NOT NULL REFERENCES webos_identity.subject,
+    lead text NOT NULL REFERENCES webos_identity.subject,
+    payer text NOT NULL REFERENCES webos_identity.subject,
+    title text NOT NULL,
+    currency text NOT NULL CHECK(currency~'^[A-Z]{3}$' AND currency<>'CC'),
+    hold_bps integer NOT NULL CHECK(hold_bps BETWEEN 0 AND 9999),
+    scope_revision bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    scope_key text NOT NULL,
+    scope_digest text NOT NULL REFERENCES webos_files.content,
+    scope_name text NOT NULL,
+    deadline date NOT NULL,
+    issued timestamptz NOT NULL DEFAULT clock_timestamp(),
+    invitation jsonb NOT NULL
+);
+CREATE TABLE webos_accounting.tender_invite (
+    tender uuid NOT NULL REFERENCES webos_accounting.tender,
+    bidder text NOT NULL REFERENCES webos_identity.subject,
+    PRIMARY KEY(tender,bidder)
+);
+CREATE INDEX tender_invite_bidder ON webos_accounting.tender_invite(bidder,tender);
+CREATE TABLE webos_accounting.tender_bid (
+    id uuid PRIMARY KEY,
+    tender uuid NOT NULL,
+    bidder text NOT NULL,
+    edition integer NOT NULL CHECK(edition>0),
+    amount bigint NOT NULL CHECK(amount BETWEEN 1 AND 9007199254740991),
+    note text NOT NULL,
+    source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    original_key text NOT NULL,
+    digest text NOT NULL REFERENCES webos_files.content,
+    name text NOT NULL,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    FOREIGN KEY(tender,bidder) REFERENCES webos_accounting.tender_invite,
+    UNIQUE(tender,bidder,edition), UNIQUE(tender,id)
+);
+CREATE TABLE webos_accounting.tender_close (
+    tender uuid PRIMARY KEY REFERENCES webos_accounting.tender,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_accounting.tender_evaluation (
+    tender uuid PRIMARY KEY REFERENCES webos_accounting.tender_close,
+    bidder_offer uuid NOT NULL,
+    evaluator text NOT NULL REFERENCES webos_identity.subject,
+    reason text NOT NULL,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    FOREIGN KEY(tender,bidder_offer) REFERENCES webos_accounting.tender_bid(tender,id)
+);
+CREATE TABLE webos_accounting.tender_award (
+    tender uuid PRIMARY KEY REFERENCES webos_accounting.tender_evaluation,
+    bid uuid NOT NULL,
+    source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    agreement text NOT NULL,
+    document text NOT NULL,
+    name text NOT NULL,
+    digest text NOT NULL REFERENCES webos_files.content,
+    reason text NOT NULL,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    works uuid UNIQUE REFERENCES webos_assets.works_project,
+    FOREIGN KEY(tender,bid) REFERENCES webos_accounting.tender_bid(tender,id),
+    UNIQUE(source,agreement)
+);
+CREATE TABLE webos_accounting.tender_ledger (
+    tender uuid PRIMARY KEY REFERENCES webos_accounting.tender_award,
+    item uuid NOT NULL,
+    origin bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    book text NOT NULL,
+    cost_account text NOT NULL,
+    cash_account text NOT NULL,
+    hold_account text NOT NULL,
+    CHECK(cost_account<>cash_account AND cost_account<>hold_account AND cash_account<>hold_account)
+);
+CREATE TABLE webos_accounting.tender_payment (
+    id uuid PRIMARY KEY,
+    tender uuid NOT NULL REFERENCES webos_accounting.tender_ledger,
+    milestone uuid NOT NULL REFERENCES webos_assets.works_milestone,
+    stage text NOT NULL CHECK(stage IN ('installment','release')),
+    work uuid NOT NULL REFERENCES webos_assets.works_result,
+    acceptance uuid NOT NULL REFERENCES webos_assets.works_result,
+    changes uuid[] NOT NULL,
+    gross bigint NOT NULL,
+    paid bigint NOT NULL CHECK(paid>0),
+    held bigint NOT NULL CHECK(held>=0),
+    payer text NOT NULL REFERENCES webos_identity.subject,
+    reference text NOT NULL,
+    paid_on date NOT NULL,
+    proof bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    proof_key text NOT NULL,
+    proof_name text NOT NULL,
+    proof_digest text UNIQUE NOT NULL REFERENCES webos_files.content,
+    journal jsonb NOT NULL,
+    accounting bigint UNIQUE REFERENCES webos_exchange.file_revision,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE(milestone,stage), UNIQUE(payer,reference),
+    CHECK(gross=paid+held)
+);
+ALTER TABLE webos_accounting.tender ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.tender_invite ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.tender_bid ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.tender_close ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.tender_evaluation ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.tender_award ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.tender_ledger ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.tender_payment ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_accounting.tender_actor(operation text) RETURNS text
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for(operation);
+BEGIN
+    IF NOT EXISTS(SELECT FROM unnest(ARRAY['contracts','records','field-service','accounting']) app
+           WHERE webos_files.app_available_to(app,who)) THEN
+        RAISE EXCEPTION 'Sign in for procurement tenders' USING ERRCODE='42501'; END IF;
+    RETURN who;
+END $$;
+
+CREATE FUNCTION webos_accounting.tender_buyer(team uuid,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT (webos_business.owns(team,who) OR webos_business.allowed(team,team,who,'manage'))
+        AND EXISTS(SELECT FROM webos_teams.member m WHERE (m.business,m.subject,m.role)=(team,who,'manager'))
+$$;
+
+CREATE FUNCTION webos_accounting.tender_supplier(team uuid,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT EXISTS(SELECT FROM webos_business.affiliation a JOIN webos_identity.account u ON u.subject=a.person AND NOT u.disabled
+        WHERE (a.business,a.person,a.relationship)=(team,who,'supplier') AND a.until_at IS NULL)
+$$;
+
+CREATE FUNCTION webos_accounting.tender_roles(t webos_accounting.tender,who text) RETURNS text[]
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT array_remove(ARRAY[
+      CASE WHEN t.buyer=who AND webos_accounting.tender_buyer(t.business,who) THEN 'buyer' END,
+      CASE WHEN t.evaluator=who AND webos_business.allowed(t.business,t.business,who,'review') THEN 'evaluator' END,
+      CASE WHEN t.lead=who AND webos_business.allowed(t.business,t.business,who,'review') THEN 'lead' END,
+      CASE WHEN t.payer=who AND (webos_business.owns(t.business,who) OR webos_business.allowed(t.business,t.business,who,'pay')) THEN 'payer' END,
+      CASE WHEN webos_accounting.tender_supplier(t.business,who) AND EXISTS(SELECT FROM webos_accounting.tender_invite i
+           WHERE (i.tender,i.bidder)=(t.id,who)) THEN 'bidder' END
+      ],NULL)
+$$;
+
+CREATE FUNCTION webos_accounting.tender_access(wanted uuid,who text,duty text DEFAULT NULL) RETURNS webos_accounting.tender
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE t webos_accounting.tender; roles text[];
+BEGIN
+    SELECT * INTO t FROM webos_accounting.tender WHERE id=wanted;
+    roles:=webos_accounting.tender_roles(t,who);
+    IF t.id IS NULL OR cardinality(roles)=0 OR (duty IS NOT NULL AND NOT duty=ANY(roles)) THEN
+        RAISE EXCEPTION 'This tender is unavailable to your account' USING ERRCODE='42501'; END IF;
+    RETURN t;
+END $$;
+
+CREATE FUNCTION webos_accounting.tender_source(who text,team uuid,item_id uuid,expected text,codec_value text)
+RETURNS webos_files.current_app_project LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE f webos_files.current_app_project;
+BEGIN
+    IF NOT webos_files.app_available_to(split_part(codec_value,'/',1),who)
+        OR EXISTS(SELECT FROM webos_teams.working_copy c WHERE (c.worker,c.item)=(who,item_id))
+        OR (team IS NOT NULL AND EXISTS(SELECT FROM webos_teams.project b WHERE (b.owner_subject,b.item)=(who,item_id)
+           AND b.business<>team)) THEN
+        RAISE EXCEPTION 'Choose an authorized original project' USING ERRCODE='42501'; END IF;
+    SELECT * INTO f FROM webos_files.current_app_project p WHERE (p.subject,p.id,p.codec)=(who,item_id,codec_value);
+    IF f.id IS NULL OR (expected IS NOT NULL AND expected IS DISTINCT FROM f.id::text||'.'||f.ordinal) THEN
+        RAISE EXCEPTION 'Reopen the current saved project' USING ERRCODE='WF409'; END IF;
+    RETURN f;
+END $$;
+
+CREATE FUNCTION webos_accounting.tender_originals(f webos_files.current_app_project)
+RETURNS TABLE(key text,name text,digest text) LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT p.key,p.name,p.digest FROM webos_records.project_originals(f.subject,f.id,f.id::text||'.'||f.ordinal) p
+      JOIN webos_files.content c ON c.digest=p.digest
+    WHERE p.name ~* '\.pdf$' AND p.size BETWEEN 6 AND 4194304 AND substring(c.bytes FOR 5)=convert_to('%PDF-','UTF8')
+$$;
+
+CREATE FUNCTION webos_accounting.tender_list() RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.tender_actor('read');
+BEGIN
+    RETURN jsonb_build_object('businesses',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.id,'name',b.name)
+        ORDER BY b.name,b.id),'[]') FROM webos_teams.business b WHERE webos_accounting.tender_buyer(b.id,who)),
+        'tenders',(SELECT coalesce(jsonb_agg(to_jsonb(k) ORDER BY k.issued DESC,k.id),'[]') FROM (
+          SELECT t.id,t.title,t.issued,b.name AS buyer,t.deadline FROM webos_accounting.tender t
+          JOIN webos_teams.business b ON b.id=t.business WHERE cardinality(webos_accounting.tender_roles(t,who))>0
+          ORDER BY t.issued DESC,t.id LIMIT 100) k));
+END $$;
+
+CREATE FUNCTION webos_accounting.tender_parties(team uuid,who text,duty text) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username),'[]')
+    FROM webos_identity.account a WHERE NOT a.disabled AND CASE duty
+      WHEN 'bidder' THEN a.subject<>who AND webos_accounting.tender_supplier(team,a.subject) AND webos_files.app_available_to('records',a.subject)
+      WHEN 'review' THEN a.subject<>who AND webos_business.allowed(team,team,a.subject,'review')
+      WHEN 'pay' THEN (webos_business.owns(team,a.subject) OR webos_business.allowed(team,team,a.subject,'pay'))
+          AND webos_files.app_available_to('accounting',a.subject) AND webos_files.app_available_to('records',a.subject)
+      ELSE false END
+$$;
+
+CREATE FUNCTION webos_accounting.tender_prepare(team uuid,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.tender_actor('read'); f webos_files.current_app_project;
+BEGIN
+    IF NOT webos_accounting.tender_buyer(team,who) THEN RAISE EXCEPTION 'The buying business manager is required' USING ERRCODE='42501'; END IF;
+    f:=webos_accounting.tender_source(who,team,project_id,expected,'records/1-json-1');
+    RETURN jsonb_build_object('originals',(SELECT coalesce(jsonb_agg(to_jsonb(p) ORDER BY p.name,p.key),'[]')
+                    FROM webos_accounting.tender_originals(f) p),
+        'bidders',webos_accounting.tender_parties(team,who,'bidder'),
+        'reviewers',webos_accounting.tender_parties(team,who,'review'),
+        'payers',webos_accounting.tender_parties(team,who,'pay'));
+END $$;
+
+CREATE FUNCTION webos_accounting.tender_publish(wanted uuid,team uuid,project_id uuid,expected text,key_value text,settings jsonb)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.tender_actor('replace'); f webos_files.current_app_project; orig record;
+    prior webos_accounting.tender; request jsonb; e text:=settings->>'evaluator'; l text:=settings->>'lead'; p text:=settings->>'payer';
+    bids text[]:=ARRAY(SELECT jsonb_array_elements_text(settings->'bidders')); due date:=(settings->>'deadline')::date;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF NOT webos_accounting.tender_buyer(team,who) THEN RAISE EXCEPTION 'The buying business manager is required' USING ERRCODE='42501'; END IF;
+    request:=jsonb_build_array(team,project_id,expected,key_value,settings);
+    SELECT * INTO prior FROM webos_accounting.tender WHERE id=wanted;
+    IF FOUND THEN
+        IF prior.buyer<>who OR prior.invitation IS DISTINCT FROM request THEN
+            RAISE EXCEPTION 'This reference records a different tender' USING ERRCODE='WF409'; END IF;
+        RETURN webos_accounting.tender_details(wanted);
+    END IF;
+    IF num_nonnulls(e,l,p)<>3 OR e IN (who,l,p) OR l IN (who,p)
+      OR NOT webos_business.allowed(team,team,e,'review') OR NOT webos_business.allowed(team,team,l,'review')
+      OR NOT (webos_business.owns(team,p) OR webos_business.allowed(team,team,p,'pay'))
+      OR cardinality(bids) NOT BETWEEN 2 AND 30 OR cardinality(bids)<>(SELECT count(DISTINCT x) FROM unnest(bids) x)
+      OR EXISTS(SELECT FROM unnest(bids) x WHERE x IN (who,e,l,p) OR NOT webos_accounting.tender_supplier(team,x)
+           OR NOT webos_files.app_available_to('records',x)) THEN
+        RAISE EXCEPTION 'Choose two or more eligible bidders and independent review appointments' USING ERRCODE='42501'; END IF;
+    IF due<(clock_timestamp() AT TIME ZONE 'UTC')::date THEN
+        RAISE EXCEPTION 'Choose a bidding deadline on or after today' USING ERRCODE='WF409'; END IF;
+    f:=webos_accounting.tender_source(who,team,project_id,expected,'records/1-json-1');
+    SELECT * INTO orig FROM webos_accounting.tender_originals(f) x WHERE x.key=key_value;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose an original scope PDF in Records' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_teams.bind_app_project(team,f.id,expected,'records/1-json-1');
+    INSERT INTO webos_accounting.tender(id,business,buyer,evaluator,lead,payer,title,currency,hold_bps,scope_revision,
+           scope_key,scope_digest,scope_name,deadline,invitation)
+      VALUES(wanted,team,who,e,l,p,settings->>'title',settings->>'currency',(settings->>'holdBps')::integer,
+        webos_exchange.reference(f.subject,f.id,f.ordinal),orig.key,orig.digest,orig.name,due,request);
+    INSERT INTO webos_accounting.tender_invite SELECT wanted,x FROM unnest(bids) x;
+    RETURN webos_accounting.tender_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.tender_records(wanted uuid,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.tender_actor('read'); t webos_accounting.tender; f webos_files.current_app_project; roles text[];
+BEGIN
+    t:=webos_accounting.tender_access(wanted,who);
+    roles:=webos_accounting.tender_roles(t,who);
+    IF NOT roles&&ARRAY['bidder','payer'] THEN RAISE EXCEPTION 'The bidder or named payer must attach their own record' USING ERRCODE='42501'; END IF;
+    f:=webos_accounting.tender_source(who,CASE WHEN 'payer'=ANY(roles) THEN t.business END,project_id,expected,'records/1-json-1');
+    RETURN (SELECT coalesce(jsonb_agg(to_jsonb(p) ORDER BY p.name,p.key),'[]') FROM webos_accounting.tender_originals(f) p);
+END $$;
+
+CREATE FUNCTION webos_accounting.tender_submit(wanted uuid,entry uuid,project_id uuid,expected text,key_value text,
+    price bigint,note_value text) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.tender_actor('replace'); t webos_accounting.tender; f webos_files.current_app_project; orig record;
+    prior webos_accounting.tender_bid; n integer;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    t:=webos_accounting.tender_access(wanted,who,'bidder');
+    SELECT * INTO prior FROM webos_accounting.tender_bid WHERE id=entry;
+    IF FOUND THEN
+        IF (prior.tender,prior.bidder,prior.amount,prior.note,prior.original_key,
+            (SELECT token FROM webos_exchange.revision_info WHERE revision=prior.source))
+           IS DISTINCT FROM (wanted,who,price,note_value,key_value,expected) THEN
+            RAISE EXCEPTION 'This identifier records a different bid' USING ERRCODE='WF409'; END IF;
+        RETURN webos_accounting.tender_details(wanted);
+    END IF;
+    IF EXISTS(SELECT FROM webos_accounting.tender_close WHERE tender=wanted) OR (clock_timestamp() AT TIME ZONE 'UTC')::date>t.deadline
+       OR (t.currency='JPY' AND mod(price,100)<>0) THEN
+        RAISE EXCEPTION 'Bidding has closed or the amount does not match the required currency' USING ERRCODE='WF409'; END IF;
+    f:=webos_accounting.tender_source(who,NULL,project_id,expected,'records/1-json-1');
+    SELECT * INTO orig FROM webos_accounting.tender_originals(f) p WHERE p.key=key_value;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Select this signed bid PDF from your saved Records project' USING ERRCODE='WF409'; END IF;
+    SELECT coalesce(max(b.edition),0)+1 INTO n FROM webos_accounting.tender_bid b WHERE (b.tender,b.bidder)=(wanted,who);
+    INSERT INTO webos_accounting.tender_bid(id,tender,bidder,edition,amount,note,source,original_key,digest,name)
+        VALUES(entry,wanted,who,n,price,note_value,webos_exchange.reference(f.subject,f.id,f.ordinal),orig.key,orig.digest,orig.name);
+    RETURN webos_accounting.tender_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.tender_seal(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.tender_actor('replace'); t webos_accounting.tender;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    t:=webos_accounting.tender_access(wanted,who,'buyer');
+    IF NOT EXISTS(SELECT FROM webos_accounting.tender_close WHERE tender=wanted) THEN
+        IF (clock_timestamp() AT TIME ZONE 'UTC')::date<=t.deadline AND EXISTS(
+           SELECT FROM webos_accounting.tender_invite i WHERE i.tender=wanted AND NOT EXISTS(
+             SELECT FROM webos_accounting.tender_bid b WHERE (b.tender,b.bidder)=(i.tender,i.bidder))) THEN
+           RAISE EXCEPTION 'Wait for all invited bids or the published deadline' USING ERRCODE='WF409'; END IF;
+        INSERT INTO webos_accounting.tender_close(tender) VALUES(wanted);
+    END IF;
+    RETURN webos_accounting.tender_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.tender_select(wanted uuid,entry uuid,reason_value text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.tender_actor('replace'); t webos_accounting.tender; prior webos_accounting.tender_evaluation;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    t:=webos_accounting.tender_access(wanted,who,'evaluator');
+    SELECT * INTO prior FROM webos_accounting.tender_evaluation WHERE tender=wanted;
+    IF FOUND THEN
+        IF (prior.bidder_offer,prior.evaluator,prior.reason) IS DISTINCT FROM (entry,who,reason_value) THEN
+            RAISE EXCEPTION 'A different evaluation already exists' USING ERRCODE='WF409'; END IF;
+        RETURN webos_accounting.tender_details(wanted);
+    END IF;
+    IF NOT EXISTS(SELECT FROM webos_accounting.tender_close WHERE tender=wanted)
+       OR NOT EXISTS(SELECT FROM webos_accounting.tender_bid b WHERE (b.tender,b.id)=(wanted,entry)
+         AND NOT EXISTS(SELECT FROM webos_accounting.tender_bid n
+           WHERE (n.tender,n.bidder)=(b.tender,b.bidder) AND n.edition>b.edition)) THEN
+         RAISE EXCEPTION 'Choose the current edition of a bid after bidding closes' USING ERRCODE='WF409'; END IF;
+    INSERT INTO webos_accounting.tender_evaluation(tender,bidder_offer,evaluator,reason) VALUES(wanted,entry,who,reason_value);
+    RETURN webos_accounting.tender_details(wanted);
+END $$;
+
+
+CREATE FUNCTION webos_accounting.tender_agreements(f webos_files.current_app_project,t webos_accounting.tender,price bigint)
+RETURNS TABLE(agreement text,document text,title text,name text,digest text)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT c.id,a.id,c.title,split_part(a.path,'/',4),a.digest
+    FROM webos_contracts.book b JOIN webos_contracts.contract c USING(book)
+    JOIN webos_contracts.attachment a ON (a.book,a.contract)=(c.book,c.id)
+    JOIN webos_files.content content ON content.digest=a.digest
+    WHERE (b.owner_subject,b.item,b.ordinal)=(f.subject,f.id,f.ordinal)
+      AND c.status='active' AND c.kind IN ('service','vendor','other')
+      AND (coalesce(c.currency,b.default_currency),c.amount*100)=(t.currency,price::numeric)
+      AND coalesce(c.billing,'one-time')='one-time' AND c.attrs->>'deletedAt' IS NULL AND a.attrs->>'deletedAt' IS NULL
+      AND a.path ~* '\.pdf$' AND split_part(a.path,'/',4) ~ '^[^/\\[:cntrl:]]+$'
+      AND octet_length(content.bytes) BETWEEN 6 AND 4194304 AND substring(content.bytes FOR 5)=convert_to('%PDF-','UTF8')
+$$;
+
+CREATE FUNCTION webos_accounting.tender_contracts(wanted uuid,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.tender_actor('read'); t webos_accounting.tender; f webos_files.current_app_project;
+    price bigint;
+BEGIN
+    t:=webos_accounting.tender_access(wanted,who,'buyer');
+    SELECT b.amount INTO price FROM webos_accounting.tender_evaluation d
+      JOIN webos_accounting.tender_bid b ON b.id=d.bidder_offer WHERE d.tender=wanted;
+    IF price IS NULL THEN RAISE EXCEPTION 'Wait for the signed evaluation' USING ERRCODE='WF409'; END IF;
+    f:=webos_accounting.tender_source(who,t.business,project_id,expected,'contracts/1-json-1');
+    RETURN (SELECT coalesce(jsonb_agg(to_jsonb(a) ORDER BY a.title,a.name),'[]')
+            FROM webos_accounting.tender_agreements(f,t,price) a);
+END $$;
+
+CREATE FUNCTION webos_accounting.tender_award(wanted uuid,entry uuid,project_id uuid,expected text,agreement_id text,
+    document_id text,digest_value text,reason_value text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.tender_actor('replace'); t webos_accounting.tender; award webos_accounting.tender_award;
+    f webos_files.current_app_project; choice record; price bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    t:=webos_accounting.tender_access(wanted,who,'buyer');
+    SELECT * INTO award FROM webos_accounting.tender_award WHERE tender=wanted;
+    IF FOUND THEN
+        IF (award.bid,award.agreement,award.document,award.digest,award.reason,
+            (SELECT token FROM webos_exchange.revision_info WHERE revision=award.source))
+         IS DISTINCT FROM (entry,agreement_id,document_id,digest_value,reason_value,expected) THEN
+            RAISE EXCEPTION 'This tender already has a different award' USING ERRCODE='WF409'; END IF;
+        RETURN webos_accounting.tender_details(wanted);
+    END IF;
+    SELECT b.amount INTO price FROM webos_accounting.tender_evaluation d JOIN webos_accounting.tender_bid b ON b.id=d.bidder_offer
+      WHERE (d.tender,d.bidder_offer)=(wanted,entry) AND webos_accounting.tender_supplier(t.business,b.bidder);
+    IF price IS NULL THEN RAISE EXCEPTION 'Use the eligible bid from the independent evaluation' USING ERRCODE='WF409'; END IF;
+    f:=webos_accounting.tender_source(who,t.business,project_id,expected,'contracts/1-json-1');
+    SELECT * INTO choice FROM webos_accounting.tender_agreements(f,t,price) a
+      WHERE (a.agreement,a.document,a.digest)=(agreement_id,document_id,digest_value);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose the executed contract that matches the winning price and currency' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_teams.bind_app_project(t.business,f.id,expected,'contracts/1-json-1');
+    INSERT INTO webos_accounting.tender_award(tender,bid,source,agreement,document,name,digest,reason)
+        VALUES(wanted,entry,webos_exchange.reference(f.subject,f.id,f.ordinal),choice.agreement,choice.document,
+           choice.name,choice.digest,reason_value);
+    RETURN webos_accounting.tender_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.tender_matching_works(wanted uuid)
+RETURNS TABLE(id uuid,title text,starts date) LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT w.id,w.title,w.starts
+     FROM webos_accounting.tender_award a JOIN webos_accounting.tender t ON t.id=a.tender
+     JOIN webos_accounting.tender_bid b ON b.id=a.bid
+     JOIN webos_assets.works_project w ON (w.business,w.superintendent,w.contractor,w.contract_revision,w.contract,w.currency,w.contract_minor)
+        =(t.business,t.buyer,b.bidder,a.source,a.agreement,t.currency,b.amount)
+     WHERE t.id=wanted AND w.created_at>=a.signed_at
+       AND NOT EXISTS(SELECT FROM webos_accounting.tender_award other WHERE other.works=w.id AND other.tender<>wanted)
+$$;
+
+CREATE FUNCTION webos_accounting.tender_works(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.tender_actor('read');
+BEGIN
+    PERFORM webos_accounting.tender_access(wanted,who,'buyer');
+    RETURN (SELECT coalesce(jsonb_agg(to_jsonb(w) ORDER BY w.title,w.id),'[]')
+        FROM webos_accounting.tender_matching_works(wanted) w);
+END $$;
+
+CREATE FUNCTION webos_accounting.tender_link(wanted uuid,works_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.tender_actor('replace'); prior uuid;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    PERFORM webos_accounting.tender_access(wanted,who,'buyer');
+    SELECT works INTO prior FROM webos_accounting.tender_award WHERE tender=wanted;
+    IF NOT FOUND OR (prior IS NOT NULL AND prior<>works_id) OR NOT EXISTS(
+          SELECT FROM webos_accounting.tender_matching_works(wanted) p WHERE p.id=works_id) THEN
+       RAISE EXCEPTION 'Select the public works project created from this exact awarded agreement and winning contractor' USING ERRCODE='WF409'; END IF;
+    UPDATE webos_accounting.tender_award SET works=works_id WHERE tender=wanted AND works IS NULL;
+    RETURN webos_accounting.tender_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.tender_books(f webos_files.current_app_project,denomination text)
+RETURNS SETOF webos_accounting.book LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT b.* FROM webos_accounting.snapshot s JOIN webos_accounting.book b USING(snapshot)
+    WHERE (s.owner_subject,s.item,s.ordinal,coalesce(b.backup_header#>>'{settings,currency}','USD'))
+           =(f.subject,f.id,f.ordinal,denomination)
+$$;
+
+CREATE FUNCTION webos_accounting.tender_account_type(account_type text) RETURNS text
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    SELECT CASE
+      WHEN account_type IN ('expense','otherExpense','cogs','otherCurrentAsset','fixedAsset') THEN 'cost'
+      WHEN account_type='bank' THEN 'cash'
+      WHEN account_type IN ('otherCurrentLiability','longTermLiability') THEN 'hold' END
+$$;
+
+CREATE FUNCTION webos_accounting.tender_accounts(wanted uuid,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.tender_actor('read'); t webos_accounting.tender; f webos_files.current_app_project;
+BEGIN
+    t:=webos_accounting.tender_access(wanted,who,'buyer');
+    f:=webos_accounting.tender_source(who,t.business,project_id,expected,'accounting/1-json-1');
+    RETURN (SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.local_id,'name',coalesce(b.profile->>'name',b.local_id),
+        'accounts',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',r.id,'name',r.fields->>'name',
+             'purpose',webos_accounting.tender_account_type(r.fields->>'type')) ORDER BY r.fields->>'name'),'[]')
+           FROM webos_accounting.record r WHERE (r.book,r.collection)=(b.book,'accounts') AND webos_accounting.tender_account_type(r.fields->>'type') IS NOT NULL
+             AND coalesce((r.fields->>'active')::boolean,true))) ORDER BY b.position),'[]') FROM webos_accounting.tender_books(f,t.currency) b);
+END $$;
+
+CREATE FUNCTION webos_accounting.tender_account_check(b webos_accounting.book,cost_id text,cash_id text,hold_id text)
+RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT b.book IS NOT NULL AND (SELECT count(*)=3 FROM webos_accounting.record r
+           WHERE (r.book,r.collection)=(b.book,'accounts') AND coalesce((r.fields->>'active')::boolean,true)
+             AND (r.id,webos_accounting.tender_account_type(r.fields->>'type')) IN ((cost_id,'cost'),(cash_id,'cash'),(hold_id,'hold')))
+$$;
+
+CREATE FUNCTION webos_accounting.tender_bind_accounts(wanted uuid,project_id uuid,expected text,book_id text,cost_id text,cash_id text,hold_id text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.tender_actor('replace'); t webos_accounting.tender; f webos_files.current_app_project;
+    b webos_accounting.book; prior webos_accounting.tender_ledger;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    t:=webos_accounting.tender_access(wanted,who,'buyer');
+    SELECT * INTO prior FROM webos_accounting.tender_ledger WHERE tender=wanted;
+    IF FOUND THEN
+        IF (prior.item,prior.book,prior.cost_account,prior.cash_account,prior.hold_account,
+             (SELECT token FROM webos_exchange.revision_info WHERE revision=prior.origin))
+          IS DISTINCT FROM (project_id,book_id,cost_id,cash_id,hold_id,expected) THEN
+            RAISE EXCEPTION 'The awarded tender already has its original accounting route' USING ERRCODE='WF409'; END IF;
+        RETURN webos_accounting.tender_details(wanted);
+    END IF;
+    IF NOT EXISTS(SELECT FROM webos_accounting.tender_award WHERE tender=wanted) THEN
+        RAISE EXCEPTION 'Award the project before choosing accounts' USING ERRCODE='WF409'; END IF;
+    f:=webos_accounting.tender_source(who,t.business,project_id,expected,'accounting/1-json-1');
+    SELECT * INTO b FROM webos_accounting.tender_books(f,t.currency) n WHERE n.local_id=book_id;
+    IF NOT webos_accounting.tender_account_check(b,cost_id,cash_id,hold_id) THEN
+        RAISE EXCEPTION 'Choose a cost, bank and retainage liability account in the tender currency' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_teams.bind_app_project(t.business,f.id,expected,'accounting/1-json-1');
+    INSERT INTO webos_accounting.tender_ledger VALUES(wanted,f.id,webos_exchange.reference(f.subject,f.id,f.ordinal),
+            book_id,cost_id,cash_id,hold_id);
+    RETURN webos_accounting.tender_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.tender_milestones(t webos_accounting.tender)
+RETURNS TABLE(id uuid,title text,scope text,work uuid,inspection uuid,work_edition bigint,acceptance_edition bigint,
+    accepted_at timestamptz,gross bigint,held bigint,changes uuid[],eligible boolean)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT m.id,m.title,p.scope,p.work,p.inspection,w.revision,i.revision,i.signed_at,p.amount,
+        CASE WHEN t.currency='JPY' THEN floor(p.amount::numeric*t.hold_bps/1000000)::bigint*100
+             ELSE floor(p.amount::numeric*t.hold_bps/10000)::bigint END,
+        ARRAY(SELECT d.change FROM webos_assets.works_change c JOIN webos_assets.works_decision d ON d.change=c.id
+             WHERE c.milestone=m.id AND d.accepted ORDER BY d.signed_at,d.change),
+        coalesce(p.passed AND v.worker=t.lead AND w.visit IS NOT NULL AND p.amount>0 AND NOT p.pending AND NOT p.active_visit
+           AND (NOT m.needs_haul OR EXISTS(SELECT FROM webos_assets.works_haul h WHERE h.milestone=m.id)),false)
+    FROM webos_accounting.tender_award a JOIN webos_assets.works_milestone m ON m.project=a.works
+    JOIN webos_assets.works_progress p ON p.milestone=m.id
+    LEFT JOIN webos_assets.works_result w ON w.visit=p.work
+    LEFT JOIN webos_assets.works_result i ON i.visit=p.inspection
+    LEFT JOIN webos_assets.works_visit v ON v.assignment=i.visit
+    WHERE a.tender=t.id ORDER BY m.sequence
+$$;
+
+CREATE FUNCTION webos_accounting.tender_details(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.tender_actor('read'); t webos_accounting.tender; roles text[]; closed timestamptz;
+    buyer_view boolean; evaluation jsonb; award jsonb; bidders jsonb; milestones jsonb; account_token text;
+BEGIN
+    t:=webos_accounting.tender_access(wanted,who);
+    roles:=webos_accounting.tender_roles(t,who);
+    buyer_view:=roles&&ARRAY['buyer','evaluator'];
+    SELECT signed_at INTO closed FROM webos_accounting.tender_close WHERE tender=wanted;
+    SELECT jsonb_build_object('id',d.bidder_offer,'reason',d.reason,'signedAt',d.signed_at,'evaluator',a.username) INTO evaluation
+        FROM webos_accounting.tender_evaluation d JOIN webos_identity.account a ON a.subject=d.evaluator
+        WHERE d.tender=wanted AND buyer_view;
+    SELECT jsonb_build_object('bid',b.id,'winner',p.username,'price',b.amount,'reason',a.reason,'signedAt',a.signed_at,
+          'agreement',r.token,'agreementHash',a.digest,'works',a.works,'project',w.title,'returned',s.signed_at) INTO award
+      FROM webos_accounting.tender_award a JOIN webos_accounting.tender_bid b ON b.id=a.bid
+      JOIN webos_identity.account p ON p.subject=b.bidder JOIN webos_exchange.revision_info r ON r.revision=a.source
+      LEFT JOIN webos_assets.works_project w ON w.id=a.works LEFT JOIN webos_assets.works_return s ON s.project=w.id
+      WHERE a.tender=wanted;
+    SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.id,'edition',b.edition,'name',a.username,'bidder',b.bidder,
+        'amount',b.amount,'note',b.note,'digest',b.digest,'title',b.name,'source',i.token,'signedAt',b.signed_at,
+        'current',NOT EXISTS(SELECT FROM webos_accounting.tender_bid newer WHERE (newer.tender,newer.bidder)=(b.tender,b.bidder)
+             AND newer.edition>b.edition)) ORDER BY a.username,b.edition),'[]') INTO bidders
+      FROM webos_accounting.tender_bid b JOIN webos_identity.account a ON a.subject=b.bidder
+      JOIN webos_exchange.revision_info i ON i.revision=b.source
+      WHERE b.tender=wanted AND (who=b.bidder OR buyer_view AND closed IS NOT NULL);
+    IF roles&&ARRAY['buyer','payer','lead'] OR EXISTS(SELECT FROM webos_accounting.tender_award d
+        JOIN webos_accounting.tender_bid b ON b.id=d.bid WHERE (d.tender,b.bidder)=(wanted,who)) THEN
+        SELECT coalesce(jsonb_agg(jsonb_build_object('id',m.id,'title',m.title,'scope',m.scope,'gross',m.gross,
+             'held',m.held,'net',m.gross-m.held,'ready',m.eligible,'accepted',m.accepted_at,
+             'work',(SELECT token FROM webos_exchange.revision_info WHERE revision=m.work_edition),
+             'inspection',(SELECT token FROM webos_exchange.revision_info WHERE revision=m.acceptance_edition),
+             'changes',m.changes,'payments',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',p.id,'phase',p.stage,'gross',p.gross,
+                  'paid',p.paid,'held',p.held,'reference',p.reference,'date',p.paid_on,'receipt',p.proof_digest,
+                  'revision',j.token,'journal',p.journal->>'num','source',r.token) ORDER BY p.signed_at),'[]')
+                FROM webos_accounting.tender_payment p JOIN webos_exchange.revision_info j ON j.revision=p.accounting
+                JOIN webos_exchange.revision_info r ON r.revision=p.proof WHERE p.milestone=m.id))),'[]')
+          INTO milestones FROM webos_accounting.tender_milestones(t) m;
+    END IF;
+    SELECT i.token INTO account_token FROM webos_accounting.tender_ledger x
+        JOIN webos_exchange.revision_info i ON i.revision=x.origin WHERE x.tender=wanted;
+    RETURN jsonb_build_object('id',t.id,'title',t.title,'currency',t.currency,'holdBps',t.hold_bps,'roles',roles,
+         'buyer',(SELECT name FROM webos_teams.business WHERE id=t.business),'issued',t.issued,'deadline',t.deadline,
+         'closed',closed,'scope',t.scope_name,'scopeHash',t.scope_digest,'bids',bidders,'evaluation',evaluation,
+         'award',award,'milestones',coalesce(milestones,'[]'),'accounting',account_token,
+         'invited',CASE WHEN buyer_view THEN (SELECT count(*) FROM webos_accounting.tender_invite d WHERE d.tender=wanted) END,
+         'submitted',CASE WHEN buyer_view THEN (SELECT count(DISTINCT b.bidder) FROM webos_accounting.tender_bid b WHERE b.tender=wanted) END);
+END $$;
+
+CREATE FUNCTION webos_accounting.tender_pdf(wanted uuid,kind_value text,entry uuid)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.tender_actor('read'); t webos_accounting.tender; roles text[]; digest_value text; name_value text;
+BEGIN
+    t:=webos_accounting.tender_access(wanted,who);
+    roles:=webos_accounting.tender_roles(t,who);
+    IF kind_value='scope' THEN digest_value:=t.scope_digest; name_value:=t.scope_name;
+    ELSIF kind_value='bid' THEN
+        SELECT b.digest,b.name INTO digest_value,name_value FROM webos_accounting.tender_bid b
+          WHERE (b.tender,b.id)=(wanted,entry) AND (b.bidder=who OR roles&&ARRAY['buyer','evaluator']
+             AND EXISTS(SELECT FROM webos_accounting.tender_close WHERE tender=wanted));
+    ELSIF kind_value='award' THEN
+        SELECT a.digest,a.name INTO digest_value,name_value FROM webos_accounting.tender_award a
+           JOIN webos_accounting.tender_bid b ON b.id=a.bid WHERE a.tender=wanted AND (b.bidder=who OR roles&&ARRAY['buyer','payer','lead','evaluator']);
+    ELSIF kind_value='payment' THEN
+        SELECT p.proof_digest,p.proof_name INTO digest_value,name_value FROM webos_accounting.tender_payment p
+         JOIN webos_accounting.tender_award a ON a.tender=p.tender JOIN webos_accounting.tender_bid b ON b.id=a.bid
+         WHERE (p.tender,p.id)=(wanted,entry) AND (b.bidder=who OR roles&&ARRAY['buyer','payer']);
+    END IF;
+    IF digest_value IS NULL THEN RAISE EXCEPTION 'The original is unavailable to your account' USING ERRCODE='42501'; END IF;
+    RETURN (SELECT jsonb_build_object('name',name_value,'sha256',digest_value,'data',encode(c.bytes,'base64'))
+            FROM webos_files.content c WHERE c.digest=digest_value);
+END $$;
+
+
+CREATE FUNCTION webos_accounting.tender_line(account_id text,delta bigint,caption text) RETURNS jsonb
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_build_object('accountId',account_id,'debit',greatest(0,delta),'credit',greatest(0,-delta),'description',caption)
+$$;
+
+CREATE FUNCTION webos_accounting.tender_write(f webos_files.current_app_project,b webos_accounting.book,journal jsonb,who text) RETURNS bigint
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE next_edition bigint:=f.ordinal+1; spec webos_files.project_codec; doc jsonb; path text[]; body bytea;
+BEGIN
+    SELECT * INTO STRICT spec FROM webos_files.project_codec WHERE codec='accounting/1-json-1';
+    doc:=webos_accounting.read_native(f.subject,f.id,f.ordinal);
+    path:=ARRAY['backup','collections','txns'];
+    IF b.position>1 THEN path:=ARRAY['books',(b.position-2)::text,'document']||path; END IF;
+    doc:=jsonb_set(doc,path,(doc#>path)||jsonb_build_array(journal));
+    body:=webos_files.write_generated(spec,f.subject,f.id,next_edition,doc);
+    IF octet_length(body)>33554432 THEN RAISE EXCEPTION 'The Accounting book exceeds its document size limit' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_files.check_quota(f.subject,octet_length(body)-f.size,0);
+    INSERT INTO webos_files.revision(subject,id,ordinal,digest,actor,accepted_at,codec,export_size)
+       VALUES(f.subject,f.id,next_edition,encode(sha256(body),'hex'),who,clock_timestamp(),spec.codec,octet_length(body));
+    RETURN webos_exchange.reference(f.subject,f.id,next_edition);
+END $$;
+
+CREATE FUNCTION webos_accounting.tender_post(wanted uuid,entry uuid,milestone_id uuid,stage_value text,transfer_reference text,
+    paid_day date,net_value bigint,project_id uuid,expected text,key_value text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.tender_actor('replace'); t webos_accounting.tender; a webos_accounting.tender_award;
+    l webos_accounting.tender_ledger; prior webos_accounting.tender_payment; installment webos_accounting.tender_payment;
+    step record; receipt record; records webos_files.current_app_project; f webos_files.current_app_project;
+    b webos_accounting.book; accepted bigint; returned timestamptz; paid bigint; held bigint;
+    gross bigint; lines jsonb; journal jsonb; caption text;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    t:=webos_accounting.tender_access(wanted,who,'payer');
+    SELECT * INTO prior FROM webos_accounting.tender_payment WHERE id=entry;
+    IF FOUND THEN
+        IF (prior.tender,prior.milestone,prior.stage,prior.reference,prior.paid_on,prior.paid,prior.payer,prior.proof_key,
+             (SELECT token FROM webos_exchange.revision_info WHERE revision=prior.proof))
+            IS DISTINCT FROM (wanted,milestone_id,stage_value,transfer_reference,paid_day,net_value,who,key_value,expected) THEN
+            RAISE EXCEPTION 'This reference already records a different signed payment' USING ERRCODE='WF409'; END IF;
+        RETURN webos_accounting.tender_details(wanted);
+    END IF;
+    SELECT * INTO a FROM webos_accounting.tender_award WHERE tender=wanted;
+    SELECT * INTO l FROM webos_accounting.tender_ledger WHERE tender=wanted;
+    SELECT * INTO step FROM webos_accounting.tender_milestones(t) m WHERE id=milestone_id;
+    IF NOT FOUND OR NOT step.eligible OR l.tender IS NULL THEN
+        RAISE EXCEPTION 'Wait for the project lead’s signed inspection, approved changes and original ledger route' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO installment FROM webos_accounting.tender_payment WHERE (milestone,stage)=(milestone_id,'installment');
+    IF stage_value='installment' THEN
+        IF installment.id IS NOT NULL THEN RAISE EXCEPTION 'The milestone already has a paid installment' USING ERRCODE='WF409'; END IF;
+        gross:=step.gross; held:=step.held; paid:=gross-held;
+        lines:=jsonb_build_array(webos_accounting.tender_line(l.cost_account,gross,'Accepted public work'),
+             webos_accounting.tender_line(l.cash_account,-paid,'External payment '||transfer_reference));
+        IF held>0 THEN lines:=lines||jsonb_build_array(webos_accounting.tender_line(l.hold_account,-held,'Contract retainage')); END IF;
+    ELSE
+        SELECT signed_at INTO returned FROM webos_assets.works_return WHERE project=a.works;
+        IF installment.id IS NULL OR installment.held<=0 OR returned IS NULL
+            OR paid_day<greatest(installment.paid_on,(returned AT TIME ZONE 'UTC')::date)
+            OR EXISTS(SELECT FROM webos_accounting.tender_payment WHERE (milestone,stage)=(milestone_id,'release')) THEN
+            RAISE EXCEPTION 'Release retained funds after signed return to service and the original installment' USING ERRCODE='WF409'; END IF;
+        paid:=installment.held; gross:=paid; held:=0;
+        lines:=jsonb_build_array(webos_accounting.tender_line(l.hold_account,paid,'Release signed retainage'),
+                  webos_accounting.tender_line(l.cash_account,-paid,'External payment '||transfer_reference));
+    END IF;
+    IF paid<>net_value OR paid_day NOT BETWEEN (step.accepted_at AT TIME ZONE 'UTC')::date AND (clock_timestamp() AT TIME ZONE 'UTC')::date THEN
+        RAISE EXCEPTION 'The recorded payment must match the accepted amount and date' USING ERRCODE='WF409'; END IF;
+    records:=webos_accounting.tender_source(who,t.business,project_id,expected,'records/1-json-1');
+    SELECT * INTO receipt FROM webos_accounting.tender_originals(records) q WHERE q.key=key_value;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Select the external payment receipt in the signed payer’s Records project' USING ERRCODE='WF409'; END IF;
+    IF EXISTS(SELECT FROM webos_accounting.tender_payment p
+         WHERE p.proof_digest=receipt.digest OR (p.payer,p.reference)=(who,transfer_reference)) THEN
+        RAISE EXCEPTION 'The external payment receipt has already been recorded' USING ERRCODE='WF409'; END IF;
+    f:=webos_accounting.tender_source(t.buyer,t.business,l.item,NULL,'accounting/1-json-1');
+    SELECT * INTO b FROM webos_accounting.tender_books(f,t.currency) q WHERE q.local_id=l.book;
+    IF NOT webos_accounting.tender_account_check(b,l.cost_account,l.cash_account,l.hold_account)
+       OR coalesce(b.backup_header#>>'{settings,closeDate}','')>=paid_day::text THEN
+        RAISE EXCEPTION 'The original account mapping or open ledger date is unavailable' USING ERRCODE='WF409'; END IF;
+    caption:=CASE stage_value WHEN 'installment' THEN 'Milestone payment' ELSE 'Retainage release' END;
+    journal:=jsonb_build_object('id','tender-'||entry,'num','TENDER-'||entry,
+       'type','journal','date',paid_day,'memo',caption||' · '||step.title||' · '||transfer_reference,'lines',lines);
+    INSERT INTO webos_accounting.tender_payment(id,tender,milestone,stage,work,acceptance,changes,gross,paid,held,payer,
+        reference,paid_on,proof,proof_key,proof_name,proof_digest,journal)
+       VALUES(entry,wanted,milestone_id,stage_value,step.work,step.inspection,step.changes,gross,paid,held,who,transfer_reference,paid_day,
+          webos_exchange.reference(records.subject,records.id,records.ordinal),receipt.key,receipt.name,receipt.digest,journal);
+    accepted:=webos_accounting.tender_write(f,b,journal,who);
+    UPDATE webos_accounting.tender_payment SET accounting=accepted WHERE id=entry;
+    RETURN webos_accounting.tender_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.tender_protect_journals() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    IF EXISTS(SELECT FROM webos_accounting.tender_payment p
+       JOIN webos_accounting.tender_ledger l ON l.tender=p.tender
+       JOIN webos_accounting.tender t ON t.id=p.tender
+       WHERE (t.buyer,l.item)=(NEW.subject,NEW.id) AND NOT EXISTS(
+          SELECT FROM webos_accounting.snapshot s JOIN webos_accounting.book b USING(snapshot)
+          JOIN webos_accounting.record x ON (x.book,x.collection,x.id)=(b.book,'txns',p.journal->>'id')
+          WHERE (s.owner_subject,s.item,s.ordinal,b.local_id)=(NEW.subject,NEW.id,NEW.ordinal,l.book)
+            AND coalesce(b.backup_header#>>'{settings,currency}','USD')=t.currency
+            AND x.fields-ARRAY['attachments','createdAt','updatedAt']=p.journal-ARRAY['id','lines']
+            AND (SELECT jsonb_agg(n.fields||jsonb_build_object('accountId',n.account,'debit',n.debit,'credit',n.credit)
+                     ORDER BY n.position) FROM webos_accounting.journal_line n WHERE (n.book,n.txn)=(b.book,x.id))=p.journal->'lines'))
+    THEN RAISE EXCEPTION 'Keep the signed milestone payment in its original native ledger' USING ERRCODE='WF409'; END IF;
+    RETURN NEW;
+END $$;
+
+CREATE TRIGGER tender_protect_journals AFTER INSERT ON webos_files.revision
+FOR EACH ROW WHEN (NEW.codec='accounting/1-json-1') EXECUTE FUNCTION webos_accounting.tender_protect_journals();
+
+REVOKE ALL ON webos_accounting.tender,webos_accounting.tender_invite,webos_accounting.tender_bid,webos_accounting.tender_close,
+    webos_accounting.tender_evaluation,webos_accounting.tender_award,webos_accounting.tender_ledger,webos_accounting.tender_payment FROM PUBLIC;
+
+DO $$
+DECLARE entry regprocedure;
+BEGIN
+    FOR entry IN SELECT p.oid::regprocedure FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+       WHERE n.nspname='webos_accounting' AND starts_with(p.proname,'tender_') LOOP
+        EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC',entry);
+    END LOOP;
+END $$;
+
+GRANT EXECUTE ON FUNCTION webos_accounting.tender_list(),webos_accounting.tender_details(uuid),
+    webos_accounting.tender_prepare(uuid,uuid,text),webos_accounting.tender_publish(uuid,uuid,uuid,text,text,jsonb),
+    webos_accounting.tender_records(uuid,uuid,text),webos_accounting.tender_submit(uuid,uuid,uuid,text,text,bigint,text),
+    webos_accounting.tender_seal(uuid),webos_accounting.tender_select(uuid,uuid,text),
+    webos_accounting.tender_contracts(uuid,uuid,text),webos_accounting.tender_award(uuid,uuid,uuid,text,text,text,text,text),
+    webos_accounting.tender_works(uuid),webos_accounting.tender_link(uuid,uuid),
+    webos_accounting.tender_accounts(uuid,uuid,text),webos_accounting.tender_bind_accounts(uuid,uuid,text,text,text,text,text),
+    webos_accounting.tender_pdf(uuid,text,uuid),webos_accounting.tender_post(uuid,uuid,uuid,text,text,date,bigint,uuid,text,text)
+    TO :"files_role";
+
+COMMIT;
+

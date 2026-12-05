@@ -12,6 +12,7 @@ from uuid import UUID
 
 from aiohttp import web
 import psycopg
+from psycopg.types.json import Jsonb
 
 from webos_storage.policy import Denied, exact, integer, parts
 
@@ -47,6 +48,28 @@ BUDGET_TEXT_LIMITS = {'title': 120, 'contractKey': 160, 'currency': 3, 'kind': 5
 # The budget functions reserve these SQL states for fixed, user-facing messages.
 BUDGET_ERRORS = {'WB403': web.HTTPForbidden, 'WB404': web.HTTPNotFound, 'WB409': web.HTTPConflict,
                  'WB422': web.HTTPUnprocessableEntity}
+
+TENDER_SOURCE = ('project', 'revision')
+TENDER_FIELDS = {
+    'tender-list': (),
+    'tender-details': ('tender',),
+    'tender-prepare': ('team', *TENDER_SOURCE),
+    'tender-publish': ('tender', 'team', *TENDER_SOURCE, 'original', 'terms'),
+    'tender-records': ('tender', *TENDER_SOURCE),
+    'tender-submit': ('tender', 'entry', *TENDER_SOURCE, 'original', 'amount', 'note'),
+    'tender-seal': ('tender',),
+    'tender-select': ('tender', 'entry', 'note'),
+    'tender-contracts': ('tender', *TENDER_SOURCE),
+    'tender-award': ('tender', 'entry', *TENDER_SOURCE, 'agreement', 'document', 'digest', 'note'),
+    'tender-works': ('tender',),
+    'tender-link': ('tender', 'works'),
+    'tender-accounts': ('tender', *TENDER_SOURCE),
+    'tender-bind-accounts': ('tender', *TENDER_SOURCE, 'book', 'cost', 'cash', 'hold'),
+    'tender-pdf': ('tender', 'kind', 'entry'),
+    'tender-post': ('tender', 'entry', 'milestone', 'stage', 'reference', 'day', 'amount', *TENDER_SOURCE, 'original'),
+}
+TENDER_READS = ('tender-list', 'tender-details', 'tender-prepare', 'tender-records', 'tender-contracts',
+                'tender-works', 'tender-accounts', 'tender-pdf')
 
 
 def identifier(value):
@@ -107,6 +130,78 @@ def budget_request(store, principal, request):
     return result
 
 
+def tender_text(value, limit):
+    if not isinstance(value, str) or not 1 <= len(value.strip()) <= limit or re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', value):
+        raise Denied('Enter valid tender details')
+    return value.strip()
+
+
+def tender_person(value):
+    if not isinstance(value, str) or not value.startswith('user:'):
+        raise Denied('Choose a named participant')
+    identifier(value[5:])
+    return value
+
+
+def tender_terms(value):
+    if not isinstance(value, dict):
+        raise Denied('Review the published tender terms')
+    exact(value, ('title', 'currency', 'holdBps', 'deadline', 'bidders', 'evaluator', 'lead', 'payer'))
+    currency = value['currency']
+    if not isinstance(currency, str) or not re.fullmatch(r'[A-Z]{3}', currency):
+        raise Denied('Choose the native tender currency')
+    if not isinstance(value['bidders'], list) or not 2 <= len(value['bidders']) <= 30:
+        raise Denied('Choose between two and thirty invited bidders')
+    return Jsonb(dict(title=tender_text(value['title'], 160), currency=currency,
+        holdBps=integer(value['holdBps'], 0, 9999), deadline=budget_value({'starts':value['deadline']}, 'starts').isoformat(),
+        bidders=[tender_person(person) for person in value['bidders']],
+        evaluator=tender_person(value['evaluator']), lead=tender_person(value['lead']), payer=tender_person(value['payer'])))
+
+
+def tender_value(request, field):
+    value = request[field]
+    if field == 'entry' and value is None and request['operation']=='tender-pdf':
+        return None
+    if field in ('tender', 'entry', 'team', 'project', 'works', 'milestone'):
+        return UUID(identifier(value))
+    if field == 'revision':
+        return project_revision(identifier(request['project']), value)
+    if field == 'terms':
+        return tender_terms(value)
+    if field == 'amount':
+        return integer(value, 1, 9_007_199_254_740_991)
+    if field == 'day':
+        return budget_value({'starts':value}, 'starts')
+    if field == 'digest' and isinstance(value, str) and re.fullmatch(r'[a-f0-9]{64}', value):
+        return value
+    if field == 'kind' and value in ('scope', 'bid', 'award', 'payment'):
+        return value
+    if field == 'stage' and value in ('installment', 'release'):
+        return value
+    limits = {'note':1000, 'original':420, 'agreement':160, 'document':160, 'book':160,
+              'cost':160, 'cash':160, 'hold':160, 'reference':160}
+    if field in limits:
+        return tender_text(value, limits[field])
+    raise Denied('Review the tender form')
+
+
+def tender_request(store, principal, request):
+    if principal.kind != 'registered':
+        raise Denied('Sign in for procurement tenders')
+    operation = request['operation']
+    fields = TENDER_FIELDS[operation]
+    exact(request, ('resource', 'operation', *fields))
+    values = tuple(tender_value(request, field) for field in fields)
+    transaction = store.tree if operation in TENDER_READS else store.mutation
+    command = operation.replace('-', '_')
+    placeholders = ','.join('%s' for _ in fields)
+    with transaction(principal) as db:
+        result, = db.execute(f'SELECT webos_accounting.{command}({placeholders})', values).fetchone()
+    if operation=='tender-post' and store.on_project_activity:
+        store.on_project_activity(principal)
+    return result
+
+
 def project_receipt(row):
     project, title, revision, digest, size = row[:5]
     return {'id': str(project), 'title': title, 'acceptedRevision': revision, 'sha256': digest, 'bytes': size}
@@ -157,6 +252,8 @@ def dispatch(store, principal, request):
         return project_request(store, principal, request)
     if op in BUDGET_FIELDS:
         return budget_request(store, principal, request)
+    if op in TENDER_FIELDS:
+        return tender_request(store, principal, request)
     if op not in ('undo-statement', 'undo-app-statement'):
         raise Denied('Unknown Accounting operation')
     catalog = op == 'undo-app-statement'
