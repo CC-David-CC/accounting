@@ -5,7 +5,7 @@
  * balance sheet that balances today still balances after ten thousand edits.
  */
 
-export const CURRENCIES = ['USD', 'CAD', 'EUR', 'GBP', 'AUD', 'NZD', 'JPY', 'CHF', 'SEK', 'NOK', 'DKK', 'INR', 'SGD', 'HKD', 'ZAR', 'MXN', 'BRL'];
+export const CURRENCIES = ['USD', 'XCC', 'CAD', 'EUR', 'GBP', 'AUD', 'NZD', 'JPY', 'CHF', 'SEK', 'NOK', 'DKK', 'INR', 'SGD', 'HKD', 'ZAR', 'MXN', 'BRL'];
 
 /** Round a float amount in major units to integer cents (half away from zero). */
 export function toCents(value) {
