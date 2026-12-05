@@ -30,6 +30,8 @@ export function mount(host) {
       if (!context.valid() || controller.signal.aborted) return;
       const {installProcurementTenders} = await import('./procurement-tenders.mjs');
       installProcurementTenders(studio,context,controller.signal,manifest.id);
+      const {installConsignments} = await import('./consignments.mjs');
+      installConsignments(studio,context,controller.signal,manifest.id);
     }).catch(error => {
       if (!controller.signal.aborted && ![403,404].includes(error.status))
         console.warn('Procurement tenders unavailable.',error.message);
