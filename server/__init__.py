@@ -348,7 +348,14 @@ def restricted_request(store, principal, request):
     command = operation.replace('-', '_')
     placeholders = ','.join('%s' for _ in fields)
     with transaction(principal) as db:
-        result, = db.execute(f'SELECT webos_accounting.{command}({placeholders})', values).fetchone()
+        try:
+            result, = db.execute(f'SELECT webos_accounting.{command}({placeholders})', values).fetchone()
+        except psycopg.errors.InsufficientPrivilege as error:
+            raise web.HTTPForbidden(text='This grant action is unavailable to your account') from error
+        except psycopg.Error as error:
+            if error.sqlstate == 'WF409':
+                raise web.HTTPConflict(text=error.diag.message_primary) from error
+            raise
     if operation == 'restricted-post' and store.on_project_activity:
         store.on_project_activity(principal)
     return result

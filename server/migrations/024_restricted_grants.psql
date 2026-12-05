@@ -418,7 +418,7 @@ DECLARE who text:=webos_accounting.restricted_actor('replace'); g webos_accounti
     d webos_accounting.restricted_approval; ac webos_accounting.restricted_accounts;
     op webos_ledger.operations; previous webos_accounting.restricted_posting;
     f webos_files.current_app_project; b webos_accounting.book; lines jsonb; journal_doc jsonb;
-    from_team uuid; to_team uuid; signer text; purpose text; expected_amount bigint; observed_after bigint;
+    from_team uuid; to_team uuid; expected_signer text; payment_purpose text; expected_amount bigint; observed_after bigint;
     posted_on date; revision_id bigint;
 BEGIN
     PERFORM pg_advisory_xact_lock(4831,0);
@@ -435,20 +435,20 @@ BEGIN
         RETURN webos_accounting.restricted_details(wanted);
     END IF;
     IF expense_id IS NULL THEN
-        from_team:=g.funder_team; to_team:=a.team; signer:=g.funder; expected_amount:=g.ceiling;
-        observed_after:=a.operation_floor; purpose:='Restricted grant '||wanted||' award';
+        from_team:=g.funder_team; to_team:=a.team; expected_signer:=g.funder; expected_amount:=g.ceiling;
+        observed_after:=a.operation_floor; payment_purpose:='Restricted grant '||wanted||' award';
     ELSE
         SELECT * INTO e FROM webos_accounting.restricted_expense WHERE (award,id)=(wanted,expense_id);
         SELECT * INTO d FROM webos_accounting.restricted_approval WHERE expense=e.id;
         IF d.approved IS DISTINCT FROM true OR NOT EXISTS(SELECT FROM webos_accounting.restricted_posting p
           WHERE p.award=wanted AND p.expense IS NULL AND webos_accounting.restricted_unreversed(p.operation)) THEN
             RAISE EXCEPTION 'Use a signed eligible expense on a cleared award' USING ERRCODE='WF409'; END IF;
-        from_team:=a.team; to_team:=e.vendor_team; signer:=g.recipient; expected_amount:=e.amount;
-        observed_after:=d.operation_floor; purpose:='Grant expense '||expense_id;
+        from_team:=a.team; to_team:=e.vendor_team; expected_signer:=g.recipient; expected_amount:=e.amount;
+        observed_after:=d.operation_floor; payment_purpose:='Grant expense '||expense_id;
     END IF;
     SELECT o.* INTO op FROM webos_ledger.operations o JOIN webos_business.transfer_signature t ON t.operation=o.seq
       WHERE (o.reference,o.kind,o.status,o.subject,t.signer,t.purpose,o.amount)=
-            (receipt_reference,'transfer','posted','party:'||from_team,signer,purpose,expected_amount)
+            (receipt_reference,'transfer','posted','party:'||from_team,expected_signer,payment_purpose,expected_amount)
         AND o.seq>observed_after AND webos_accounting.restricted_unreversed(o.seq)
         AND EXISTS(SELECT FROM webos_ledger.movements m WHERE (m.operation,m.source,m.destination,m.amount)=
             (o.seq,'regular:party:'||from_team,'regular:party:'||to_team,expected_amount))
