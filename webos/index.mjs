@@ -44,6 +44,8 @@ export function mount(host) {
       installJointVentures(studio,context,controller.signal,manifest.id);
       const {installCargoClaims} = await import('./cargo-claims.mjs');
       installCargoClaims(studio,context,controller.signal,manifest.id);
+      const {installRestrictedGrants} = await import('./restricted-grants.mjs');
+      installRestrictedGrants(studio,context,controller.signal,manifest.id);
     }).catch(error => {
       if (!controller.signal.aborted && ![403,404].includes(error.status))
         console.warn('Procurement tenders unavailable.',error.message);

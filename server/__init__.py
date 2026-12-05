@@ -87,6 +87,23 @@ SHARED_FIELDS = {
 }
 SHARED_READS = ('shared-list', 'shared-details', 'shared-pdf', 'shared-options', 'shared-partner-options',
                 'shared-accounts')
+RESTRICTED_FIELDS = {
+    'restricted-list': (),
+    'restricted-details': ('award',),
+    'restricted-options': ('team', *TENDER_SOURCE),
+    'restricted-offer': ('award', 'team', *TENDER_SOURCE, 'terms'),
+    'restricted-accept': ('award', 'team', 'digest'),
+    'restricted-original': ('award', 'expenseId'),
+    'restricted-expense-options': ('award', *TENDER_SOURCE),
+    'restricted-submit': ('award', 'expenseId', *TENDER_SOURCE, 'entry', 'vendor'),
+    'restricted-decide': ('award', 'expenseId', 'approve', 'note'),
+    'restricted-account-options': ('award', *TENDER_SOURCE),
+    'restricted-bind': ('award', *TENDER_SOURCE, 'book', 'mapping'),
+    'restricted-post': ('award', 'expenseId', 'reference'),
+    'restricted-publish': ('award', 'requestId'),
+}
+RESTRICTED_READS = ('restricted-list', 'restricted-details', 'restricted-options', 'restricted-original',
+                    'restricted-expense-options', 'restricted-account-options')
 
 
 def identifier(value):
@@ -272,6 +289,71 @@ def shared_request(store, principal, request):
     return result
 
 
+def restricted_digest(value):
+    if not isinstance(value, str) or not re.fullmatch('[a-f0-9]{64}', value):
+        raise Denied('Review the exact award or receipt')
+    return value
+
+
+def restricted_terms(value):
+    if not isinstance(value, dict):
+        raise Denied('Review the grant terms')
+    exact(value, ('recipient', 'lead', 'agreement', 'document', 'pdf', 'categories'))
+    categories = value['categories']
+    if not isinstance(categories, dict) or not 1 <= len(categories) <= 25:
+        raise Denied('Choose from one to 25 eligible expense categories')
+    return Jsonb({
+        'recipient': tender_person(value['recipient']),
+        'lead': tender_person(value['lead']),
+        'agreement': tender_text(value['agreement'], 160),
+        'document': tender_text(value['document'], 160),
+        'pdf': restricted_digest(value['pdf']),
+        'categories': {tender_text(name, 100): integer(amount, 1, 90_071_992_547_409)
+                       for name, amount in categories.items()},
+    })
+
+
+def restricted_value(request, field):
+    value = request[field]
+    if field == 'expenseId' and value is None and request['operation'] in ('restricted-original', 'restricted-post'):
+        return None
+    if field in ('award', 'expenseId', 'project', 'team', 'vendor', 'requestId'):
+        return UUID(identifier(value))
+    if field == 'revision':
+        return project_revision(identifier(request['project']), value)
+    if field == 'terms':
+        return restricted_terms(value)
+    if field == 'digest':
+        return restricted_digest(value)
+    if field == 'mapping':
+        if not isinstance(value, dict):
+            raise Denied('Choose the grant accounts')
+        exact(value, ('wallet', 'restricted', 'program', 'income', 'fees'))
+        return Jsonb({key: tender_text(account, 160) for key, account in value.items()})
+    if field == 'approve':
+        if type(value) is not bool:
+            raise Denied('Choose an expense decision')
+        return value
+    return tender_text(value, 500 if field == 'note' else 160)
+
+
+def restricted_request(store, principal, request):
+    if principal.kind != 'registered':
+        raise Denied('Sign in for restricted grants')
+    operation = request['operation']
+    fields = RESTRICTED_FIELDS[operation]
+    exact(request, ('resource', 'operation', *fields))
+    values = tuple(restricted_value(request, field) for field in fields)
+    transaction = store.tree if operation in RESTRICTED_READS else store.mutation
+    command = operation.replace('-', '_')
+    placeholders = ','.join('%s' for _ in fields)
+    with transaction(principal) as db:
+        result, = db.execute(f'SELECT webos_accounting.{command}({placeholders})', values).fetchone()
+    if operation == 'restricted-post' and store.on_project_activity:
+        store.on_project_activity(principal)
+    return result
+
+
 def project_receipt(row):
     project, title, revision, digest, size = row[:5]
     return {'id': str(project), 'title': title, 'acceptedRevision': revision, 'sha256': digest, 'bytes': size}
@@ -326,6 +408,8 @@ def dispatch(store, principal, request):
         return tender_request(store, principal, request)
     if op in SHARED_FIELDS:
         return shared_request(store, principal, request)
+    if op in RESTRICTED_FIELDS:
+        return restricted_request(store, principal, request)
     if op not in ('undo-statement', 'undo-app-statement'):
         raise Denied('Unknown Accounting operation')
     catalog = op == 'undo-app-statement'
