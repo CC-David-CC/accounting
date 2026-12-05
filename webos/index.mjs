@@ -38,6 +38,8 @@ export function mount(host) {
       installInKindSettlements(studio,context,controller.signal,manifest.id);
       const {installPurchasingAgents} = await import('./purchasing-agents.mjs');
       installPurchasingAgents(studio,context,controller.signal,manifest.id);
+      const {installConcessionRoyalties} = await import('./concession-royalties.mjs');
+      installConcessionRoyalties(studio,context,controller.signal,manifest.id);
     }).catch(error => {
       if (!controller.signal.aborted && ![403,404].includes(error.status))
         console.warn('Procurement tenders unavailable.',error.message);
