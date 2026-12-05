@@ -1,0 +1,579 @@
+BEGIN;
+
+CREATE TABLE webos_accounting.shared_service (
+    id uuid PRIMARY KEY,
+    host uuid NOT NULL REFERENCES webos_teams.business,
+    host_council text NOT NULL REFERENCES webos_identity.subject,
+    partner_council text NOT NULL REFERENCES webos_identity.subject,
+    operator text NOT NULL REFERENCES webos_identity.subject,
+    enterprise uuid NOT NULL REFERENCES webos_business.workspace,
+    agreement bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    contract text NOT NULL,
+    document text NOT NULL,
+    pdf text NOT NULL REFERENCES webos_files.content,
+    pdf_name text NOT NULL,
+    title text NOT NULL,
+    unit text NOT NULL,
+    currency text NOT NULL CHECK(currency~'^[A-Z]{3}$' AND currency<>'CC'),
+    cost_minor bigint NOT NULL CHECK(cost_minor BETWEEN 1 AND 9007199254740991),
+    cc_per_unit integer NOT NULL CHECK(cc_per_unit BETWEEN 1 AND 1000000),
+    digest text NOT NULL,
+    offered_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    request jsonb NOT NULL
+);
+CREATE TABLE webos_accounting.shared_service_party (
+    service uuid NOT NULL REFERENCES webos_accounting.shared_service,
+    side text NOT NULL CHECK(side IN ('host','partner')),
+    business uuid NOT NULL REFERENCES webos_teams.business,
+    council text NOT NULL REFERENCES webos_identity.subject,
+    treasurer text NOT NULL REFERENCES webos_identity.subject,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(service,side), UNIQUE(service,business), UNIQUE(service,council), UNIQUE(service,treasurer),
+    CHECK(council<>treasurer)
+);
+CREATE INDEX shared_service_actors ON webos_accounting.shared_service_party(service,council,treasurer);
+CREATE INDEX shared_service_treasurer ON webos_accounting.shared_service_party(treasurer);
+CREATE TABLE webos_accounting.shared_service_visit (
+    service uuid NOT NULL REFERENCES webos_accounting.shared_service,
+    side text NOT NULL CHECK(side IN ('host','partner')),
+    assignment uuid NOT NULL UNIQUE REFERENCES webos_field_service.visit_assignment,
+    title text NOT NULL,
+    visit_day date NOT NULL,
+    PRIMARY KEY(service,side)
+);
+CREATE TABLE webos_accounting.shared_service_report (
+    service uuid NOT NULL,
+    side text NOT NULL,
+    edition bigint UNIQUE NOT NULL REFERENCES webos_exchange.file_revision,
+    actor text NOT NULL REFERENCES webos_identity.subject,
+    units bigint NOT NULL CHECK(units BETWEEN 1 AND 1000000),
+    note text NOT NULL,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(service,side),
+    FOREIGN KEY(service,side) REFERENCES webos_accounting.shared_service_visit
+);
+CREATE TABLE webos_accounting.shared_service_approval (
+    service uuid NOT NULL,
+    side text NOT NULL,
+    actor text NOT NULL REFERENCES webos_identity.subject,
+    digest text NOT NULL,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(service,side),
+    FOREIGN KEY(service,side) REFERENCES webos_accounting.shared_service_party
+);
+CREATE TABLE webos_accounting.shared_service_ledger (
+    service uuid NOT NULL,
+    side text NOT NULL,
+    item uuid NOT NULL,
+    original bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    book text NOT NULL,
+    expense text NOT NULL,
+    fee text NOT NULL,
+    wallet text NOT NULL,
+    PRIMARY KEY(service,side),
+    FOREIGN KEY(service,side) REFERENCES webos_accounting.shared_service_party,
+    CHECK(expense<>fee AND expense<>wallet AND fee<>wallet)
+);
+CREATE TABLE webos_accounting.shared_service_payment (
+    service uuid NOT NULL,
+    side text NOT NULL,
+    operation bigint UNIQUE NOT NULL REFERENCES webos_ledger.operations,
+    signer text NOT NULL REFERENCES webos_identity.subject,
+    principal bigint NOT NULL CHECK(principal>0),
+    fee bigint NOT NULL CHECK(fee>=0),
+    native_amount bigint NOT NULL CHECK(native_amount>0),
+    native_fee bigint NOT NULL CHECK(native_fee>=0),
+    journal jsonb NOT NULL,
+    accounting bigint UNIQUE REFERENCES webos_exchange.file_revision,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(service,side),
+    FOREIGN KEY(service,side) REFERENCES webos_accounting.shared_service_approval,
+    FOREIGN KEY(service,side) REFERENCES webos_accounting.shared_service_ledger
+);
+ALTER TABLE webos_accounting.shared_service ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.shared_service_party ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.shared_service_visit ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.shared_service_report ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.shared_service_approval ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.shared_service_ledger ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.shared_service_payment ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_accounting.shared_actor(op text) RETURNS text
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for(op);
+BEGIN
+    IF NOT EXISTS(SELECT FROM unnest(ARRAY['contracts','field-service','accounting']) a
+        WHERE webos_files.app_available_to(a,who)) THEN
+        RAISE EXCEPTION 'Sign in for shared services' USING ERRCODE='42501'; END IF;
+    RETURN who;
+END $$;
+
+CREATE FUNCTION webos_accounting.shared_customer(team uuid,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT EXISTS(SELECT FROM webos_business.affiliation a JOIN webos_identity.account u ON u.subject=a.person AND NOT u.disabled
+        WHERE (a.business,a.person,a.relationship)=(team,who,'customer') AND a.until_at IS NULL)
+$$;
+
+CREATE FUNCTION webos_accounting.shared_role(s webos_accounting.shared_service,who text) RETURNS text
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT CASE
+      WHEN who=s.host_council AND webos_accounting.tender_buyer(s.host,who) THEN 'host-council'
+      WHEN who=s.partner_council AND webos_accounting.shared_customer(s.host,who)
+           AND (NOT EXISTS(SELECT FROM webos_accounting.shared_service_party p WHERE (p.service,p.side)=(s.id,'partner'))
+                OR EXISTS(SELECT FROM webos_accounting.shared_service_party p WHERE (p.service,p.side)=(s.id,'partner')
+                    AND webos_accounting.tender_buyer(p.business,who))) THEN 'partner-council'
+      WHEN who=s.operator AND webos_business.allowed(s.host,s.host,who,'work')
+           AND webos_business.owns(s.enterprise,who) THEN 'operator'
+      ELSE (SELECT p.side||'-treasurer' FROM webos_accounting.shared_service_party p
+            WHERE (p.service,p.treasurer)=(s.id,who) AND webos_business.allowed(p.business,p.business,who,'pay'))
+    END
+$$;
+
+CREATE FUNCTION webos_accounting.shared_access(wanted uuid,who text) RETURNS webos_accounting.shared_service
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE s webos_accounting.shared_service;
+BEGIN
+    SELECT * INTO s FROM webos_accounting.shared_service WHERE id=wanted;
+    IF s.id IS NULL OR webos_accounting.shared_role(s,who) IS NULL THEN
+        RAISE EXCEPTION 'This shared service is unavailable to your account' USING ERRCODE='42501'; END IF;
+    RETURN s;
+END $$;
+
+CREATE FUNCTION webos_accounting.shared_party(s webos_accounting.shared_service,who text,suffix text)
+RETURNS webos_accounting.shared_service_party LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE p webos_accounting.shared_service_party; duty text:=webos_accounting.shared_role(s,who);
+BEGIN
+    IF duty IS NULL OR split_part(duty,'-',2)<>suffix THEN
+        RAISE EXCEPTION 'Use the authorized council or treasurer account for this town' USING ERRCODE='42501'; END IF;
+    SELECT * INTO p FROM webos_accounting.shared_service_party WHERE (service,side)=(s.id,split_part(duty,'-',1));
+    IF p.business IS NULL THEN RAISE EXCEPTION 'Sign the agreement for this town first' USING ERRCODE='WF409'; END IF;
+    RETURN p;
+END $$;
+
+CREATE FUNCTION webos_accounting.shared_treasurer(team uuid,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT webos_business.allowed(team,team,who,'pay') AND webos_files.app_available_to('accounting',who)
+$$;
+
+CREATE FUNCTION webos_accounting.shared_treasurers(team uuid,council text) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username),'[]')
+    FROM webos_identity.account a WHERE a.subject<>council AND NOT a.disabled AND webos_accounting.shared_treasurer(team,a.subject)
+$$;
+
+CREATE FUNCTION webos_accounting.shared_contracts(f webos_files.current_app_project)
+RETURNS TABLE(contract text,document text,digest text,title text,name text,currency text,amount bigint,scope text,starts date,ends date)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT x.contract,x.document,x.digest,c.title,x.details->>'name',c.currency,
+        webos_invoice.minor_units(to_jsonb(c.amount),c.currency),c.attrs->>'notes',
+        nullif(c.starts,'')::date,nullif(c.ends,'')::date
+    FROM webos_field_service.start_client_documents(f) x
+    JOIN webos_contracts.book b ON (b.owner_subject,b.item,b.ordinal)=(f.subject,f.id,f.ordinal)
+    JOIN webos_contracts.contract c ON (c.book,c.id)=(b.book,x.contract)
+    WHERE c.amount>0 AND c.currency ~ '^[A-Z]{3}$' AND c.currency<>'CC' AND coalesce(c.billing,'one-time')='one-time'
+        AND nullif(c.starts,'') IS NOT NULL AND nullif(c.ends,'') IS NOT NULL
+        AND nullif(btrim(c.attrs->>'notes'),'') IS NOT NULL
+$$;
+
+CREATE FUNCTION webos_accounting.shared_candidates(team uuid) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(jsonb_agg(v ORDER BY v->>'date',v->>'start',v->>'id'),'[]')
+    FROM webos_field_service.equipment_visit_candidates(team) v
+    WHERE NOT EXISTS(SELECT FROM webos_accounting.shared_service_visit a WHERE a.assignment=(v->>'id')::uuid)
+$$;
+
+CREATE FUNCTION webos_accounting.shared_participants(team uuid,who text) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_build_object('partners',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username)
+        ORDER BY a.username),'[]') FROM webos_identity.account a WHERE a.subject<>who
+            AND webos_accounting.shared_customer(team,a.subject) AND webos_files.app_available_to('contracts',a.subject)),
+        'providers',(SELECT coalesce(jsonb_agg(jsonb_build_object('business',p.business,'actor',p.owner,'name',b.name,'person',a.username)
+        ORDER BY b.name,a.username),'[]') FROM webos_business.ownership p
+        JOIN webos_teams.business b ON b.id=p.business JOIN webos_identity.account a ON a.subject=p.owner
+        WHERE p.until_at IS NULL AND p.owner<>who AND p.business<>team AND NOT a.disabled
+          AND webos_business.allowed(team,team,p.owner,'work') AND webos_files.app_available_to('field-service',p.owner)),
+        'treasurers',webos_accounting.shared_treasurers(team,who))
+$$;
+
+CREATE FUNCTION webos_accounting.shared_options(team uuid,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.shared_actor('read'); f webos_files.current_app_project;
+BEGIN
+    IF NOT webos_accounting.tender_buyer(team,who) THEN RAISE EXCEPTION 'The host council is required' USING ERRCODE='42501'; END IF;
+    f:=webos_accounting.tender_source(who,team,project_id,expected,'contracts/1-json-1');
+    RETURN webos_accounting.shared_participants(team,who)||jsonb_build_object('contracts',
+        (SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.title,x.name),'[]') FROM webos_accounting.shared_contracts(f) x),
+        'visits',webos_accounting.shared_candidates(team));
+END $$;
+
+CREATE FUNCTION webos_accounting.shared_allocation(s webos_accounting.shared_service) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH report AS (
+        SELECT sum(r.units) AS total,max(r.units) FILTER(WHERE r.side='host') AS host_units,
+           max(r.units) FILTER(WHERE r.side='partner') AS partner_units,
+           jsonb_agg(jsonb_build_array(r.side,r.edition,r.units) ORDER BY r.side) AS basis
+        FROM webos_accounting.shared_service_report r WHERE r.service=s.id HAVING count(*)=2
+    ), allocated AS (
+        SELECT report.*,floor(s.cost_minor*host_units::numeric/(total*step))*step AS a
+        FROM report CROSS JOIN (SELECT CASE s.currency WHEN 'JPY' THEN 100 ELSE 1 END AS step) currency_step
+    ), result AS (SELECT *,s.cost_minor-a AS b FROM allocated)
+    SELECT jsonb_build_object(
+       'host',jsonb_build_object('units',host_units,'minor',a,'cc',CASE WHEN a>0 THEN greatest(1,round(a*s.cc_per_unit/100)) ELSE 0 END),
+       'partner',jsonb_build_object('units',partner_units,'minor',b,'cc',CASE WHEN b>0 THEN greatest(1,round(b*s.cc_per_unit/100)) ELSE 0 END),
+       'digest',encode(sha256(convert_to(jsonb_build_array(s.id,s.digest,basis,a,b)::text,'UTF8')),'hex'))
+    FROM result
+$$;
+
+CREATE FUNCTION webos_accounting.shared_purpose(wanted uuid,side text) RETURNS text
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$ SELECT 'Shared service '||wanted::text||' '||side $$;
+
+CREATE FUNCTION webos_accounting.shared_details(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.shared_actor('read'); s webos_accounting.shared_service; duty text; own_side text;
+    allocation jsonb; accepted_count integer; payments jsonb; own_payment jsonb; own_posting text;
+BEGIN
+    s:=webos_accounting.shared_access(wanted,who);
+    duty:=webos_accounting.shared_role(s,who);
+    IF duty<>'operator' THEN own_side:=split_part(duty,'-',1); END IF;
+    allocation:=webos_accounting.shared_allocation(s);
+    SELECT count(*) INTO accepted_count FROM webos_accounting.shared_service_approval WHERE service=wanted;
+    SELECT coalesce(jsonb_object_agg(p.side,jsonb_build_object('name',b.name,'paymentRecorded',o.operation IS NOT NULL)),'{}') INTO payments
+        FROM webos_accounting.shared_service_party p JOIN webos_teams.business b ON b.id=p.business
+        LEFT JOIN webos_accounting.shared_service_payment o ON (o.service,o.side)=(p.service,p.side) WHERE p.service=wanted;
+    SELECT jsonb_build_object('reference',o.reference,'principal',p.principal,'fee',p.fee,'totalDebit',p.principal+p.fee,
+        'nativeFee',p.native_fee,'journal',p.journal->>'num','revision',i.token,'signer',a.username) INTO own_payment
+    FROM webos_accounting.shared_service_payment p JOIN webos_ledger.operations o ON o.seq=p.operation
+    JOIN webos_exchange.revision_info i ON i.revision=p.accounting JOIN webos_identity.account a ON a.subject=p.signer
+    WHERE (p.service,p.side)=(wanted,own_side);
+    SELECT i.token INTO own_posting FROM webos_accounting.shared_service_ledger l JOIN webos_exchange.revision_info i ON i.revision=l.original
+    WHERE (l.service,l.side)=(wanted,own_side);
+    RETURN jsonb_build_object('id',s.id,'title',s.title,'role',duty,'side',own_side,'hostBusiness',s.host,
+        'providerBusiness',s.enterprise,'provider',webos_business.wallet_name('party:'||s.enterprise),'currency',s.currency,
+        'totalMinor',s.cost_minor,'ccRate',s.cc_per_unit,'unit',s.unit,'digest',s.digest,'pdf',s.pdf,'pdfName',s.pdf_name,
+        'agreement',(SELECT token FROM webos_exchange.revision_info WHERE revision=s.agreement),
+        'signed',(SELECT jsonb_object_agg(p.side,jsonb_build_object('signedAt',p.signed_at,'council',c.username,'treasurer',t.username))
+            FROM webos_accounting.shared_service_party p JOIN webos_identity.account c ON c.subject=p.council
+            JOIN webos_identity.account t ON t.subject=p.treasurer WHERE p.service=wanted),
+        'visits',(SELECT jsonb_agg(jsonb_build_object('side',v.side,'id',v.assignment,'title',v.title,'day',v.visit_day,
+            'done',n.assignment IS NOT NULL,'report',CASE WHEN r.actor IS NOT NULL THEN jsonb_build_object('units',r.units,'note',r.note,
+                'edition',i.token,'signedAt',r.signed_at) END) ORDER BY v.side)
+          FROM webos_accounting.shared_service_visit v LEFT JOIN webos_field_service.visit_receipt n ON n.assignment=v.assignment
+          LEFT JOIN webos_accounting.shared_service_report r ON (r.service,r.side)=(v.service,v.side)
+          LEFT JOIN webos_exchange.revision_info i ON i.revision=r.edition WHERE v.service=wanted),
+        'allocation',allocation,'approvals',(SELECT coalesce(jsonb_object_agg(p.side,p.signed_at),'{}')
+            FROM webos_accounting.shared_service_approval p WHERE p.service=wanted),'confirmed',accepted_count=2,
+        'towns',payments,'ledger',own_posting,'payment',own_payment,
+        'paymentPurpose',CASE WHEN own_side IS NOT NULL AND accepted_count=2
+            AND (allocation->own_side->>'cc')::numeric>0 THEN webos_accounting.shared_purpose(wanted,own_side) END,
+        'currentFee',CASE WHEN split_part(duty,'-',2)='treasurer' AND accepted_count=2 AND own_payment IS NULL
+            AND (allocation->own_side->>'cc')::numeric>0
+            THEN webos_ledger.transfer_price() END);
+END $$;
+
+
+CREATE FUNCTION webos_accounting.shared_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.shared_actor('read');
+BEGIN
+    RETURN jsonb_build_object('businesses',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.id,'name',b.name)
+         ORDER BY b.name,b.id),'[]') FROM webos_teams.business b WHERE webos_accounting.tender_buyer(b.id,who)),
+       'services',(SELECT coalesce(jsonb_agg(to_jsonb(i) ORDER BY i.offered_at DESC,i.id),'[]') FROM (
+          SELECT s.id,s.title,s.offered_at,b.name AS host FROM webos_accounting.shared_service s
+          JOIN webos_teams.business b ON b.id=s.host WHERE webos_accounting.shared_role(s,who) IS NOT NULL
+          ORDER BY s.offered_at DESC,s.id LIMIT 100) i));
+END $$;
+
+CREATE FUNCTION webos_accounting.shared_offer(wanted uuid,team uuid,project_id uuid,expected text,terms jsonb)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.shared_actor('replace'); second text:=terms->>'partner'; operator_value text:=terms->>'operator';
+    enterprise_id uuid:=(terms->>'enterprise')::uuid; treasurer_value text:=terms->>'treasurer'; rate integer:=(terms->>'rate')::integer;
+    a uuid:=(terms->>'hostVisit')::uuid; b uuid:=(terms->>'partnerVisit')::uuid;
+    f webos_files.current_app_project; selected record; first_visit jsonb; second_visit jsonb; visits jsonb;
+    prior webos_accounting.shared_service; payload jsonb; origin bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF NOT webos_accounting.tender_buyer(team,who) THEN RAISE EXCEPTION 'The host council is required' USING ERRCODE='42501'; END IF;
+    payload:=jsonb_build_array(team,project_id,expected,terms);
+    SELECT * INTO prior FROM webos_accounting.shared_service WHERE id=wanted;
+    IF FOUND THEN
+        IF prior.host_council<>who OR prior.request IS DISTINCT FROM payload THEN
+            RAISE EXCEPTION 'This identifier belongs to another agreement' USING ERRCODE='WF409'; END IF;
+        RETURN webos_accounting.shared_details(wanted);
+    END IF;
+    IF second IN (who,operator_value,treasurer_value) OR operator_value IN (who,treasurer_value)
+       OR treasurer_value=who OR enterprise_id=team
+       OR NOT webos_accounting.shared_customer(team,second) OR NOT webos_files.app_available_to('contracts',second)
+       OR NOT webos_business.allowed(team,team,operator_value,'work') OR NOT webos_business.owns(enterprise_id,operator_value)
+       OR NOT webos_accounting.shared_treasurer(team,treasurer_value) THEN
+        RAISE EXCEPTION 'Choose a neighboring council, independent operator and appointed treasurer' USING ERRCODE='42501'; END IF;
+    f:=webos_accounting.tender_source(who,team,project_id,expected,'contracts/1-json-1');
+    SELECT * INTO selected FROM webos_accounting.shared_contracts(f) x
+       WHERE (x.contract,x.document,x.digest)=(terms->>'contract',terms->>'document',terms->>'pdf');
+    IF NOT FOUND OR (selected.amount::numeric*rate/100)>9007199254740991 THEN
+        RAISE EXCEPTION 'Use the original priced agreement and an exact supported rate' USING ERRCODE='WF409'; END IF;
+    visits:=webos_accounting.shared_candidates(team);
+    SELECT v INTO first_visit FROM jsonb_array_elements(visits) v WHERE (v->>'id',v->>'worker')=(a::text,operator_value);
+    SELECT v INTO second_visit FROM jsonb_array_elements(visits) v WHERE (v->>'id',v->>'worker')=(b::text,operator_value);
+    IF a=b OR first_visit IS NULL OR second_visit IS NULL
+       OR EXISTS(SELECT FROM (VALUES (first_visit),(second_visit)) p(v)
+              WHERE (p.v->>'date')::date<selected.starts OR (p.v->>'date')::date>selected.ends) THEN
+        RAISE EXCEPTION 'Choose the two saved visits assigned to the provider during the agreement period' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_teams.bind_app_project(team,f.id,expected,'contracts/1-json-1');
+    origin:=webos_exchange.reference(f.subject,f.id,f.ordinal);
+    INSERT INTO webos_accounting.shared_service(id,host,host_council,partner_council,operator,enterprise,agreement,contract,document,
+       pdf,pdf_name,title,unit,currency,cost_minor,cc_per_unit,digest,request)
+      VALUES(wanted,team,who,second,operator_value,enterprise_id,origin,selected.contract,selected.document,selected.digest,
+       selected.name,selected.title,terms->>'unit',selected.currency,selected.amount,rate,
+       encode(sha256(convert_to(jsonb_build_array(wanted,origin,selected.digest,selected.amount,selected.currency,payload)::text,'UTF8')),'hex'),payload);
+    INSERT INTO webos_accounting.shared_service_party(service,side,business,council,treasurer)
+       VALUES(wanted,'host',team,who,treasurer_value);
+    INSERT INTO webos_accounting.shared_service_visit VALUES
+       (wanted,'host',a,first_visit->>'title',(first_visit->>'date')::date),
+       (wanted,'partner',b,second_visit->>'title',(second_visit->>'date')::date);
+    RETURN webos_accounting.shared_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.shared_pdf(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.shared_actor('read'); s webos_accounting.shared_service;
+BEGIN
+    s:=webos_accounting.shared_access(wanted,who);
+    RETURN (SELECT jsonb_build_object('name',s.pdf_name,'sha256',s.pdf,'data',encode(c.bytes,'base64'))
+            FROM webos_files.content c WHERE c.digest=s.pdf);
+END $$;
+
+CREATE FUNCTION webos_accounting.shared_partner_options(wanted uuid,team uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.shared_actor('read'); s webos_accounting.shared_service;
+BEGIN
+    s:=webos_accounting.shared_access(wanted,who);
+    IF who<>s.partner_council OR team IN (s.host,s.enterprise) OR NOT webos_accounting.tender_buyer(team,who) THEN
+        RAISE EXCEPTION 'Choose the neighboring town represented by this council' USING ERRCODE='42501'; END IF;
+    RETURN webos_accounting.shared_treasurers(team,who);
+END $$;
+
+CREATE FUNCTION webos_accounting.shared_accept(wanted uuid,team uuid,treasurer_value text,proof text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.shared_actor('replace'); s webos_accounting.shared_service; p webos_accounting.shared_service_party;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    s:=webos_accounting.shared_access(wanted,who);
+    IF who<>s.partner_council OR team IN (s.host,s.enterprise) OR NOT webos_accounting.tender_buyer(team,who)
+       OR treasurer_value IN (who,s.host_council,s.operator) OR NOT webos_accounting.shared_treasurer(team,treasurer_value)
+       OR EXISTS(SELECT FROM webos_accounting.shared_service_party a WHERE (a.service,a.side,a.treasurer)=(s.id,'host',treasurer_value))
+    THEN RAISE EXCEPTION 'Name the neighboring town and its independent treasurer' USING ERRCODE='42501'; END IF;
+    IF s.digest IS DISTINCT FROM proof THEN RAISE EXCEPTION 'Sign the exact joint service agreement' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO p FROM webos_accounting.shared_service_party WHERE (service,side)=(wanted,'partner');
+    IF FOUND THEN
+        IF (p.business,p.treasurer) IS DISTINCT FROM (team,treasurer_value) THEN
+            RAISE EXCEPTION 'The neighboring council already signed its party and treasurer' USING ERRCODE='WF409'; END IF;
+    ELSE
+        INSERT INTO webos_accounting.shared_service_party(service,side,business,council,treasurer)
+            VALUES(wanted,'partner',team,who,treasurer_value);
+    END IF;
+    RETURN webos_accounting.shared_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.shared_report(wanted uuid,assignment_id uuid,units_value bigint,note_value text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.shared_actor('replace'); s webos_accounting.shared_service;
+    v webos_accounting.shared_service_visit; prior webos_accounting.shared_service_report; completion bigint; second_signed timestamptz;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    s:=webos_accounting.shared_access(wanted,who);
+    IF webos_accounting.shared_role(s,who)<>'operator' THEN RAISE EXCEPTION 'The appointed operator signs actual work' USING ERRCODE='42501'; END IF;
+    SELECT * INTO v FROM webos_accounting.shared_service_visit WHERE (service,assignment)=(wanted,assignment_id);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose the assigned original service visit' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO prior FROM webos_accounting.shared_service_report WHERE (service,side)=(wanted,v.side);
+    IF FOUND THEN
+        IF (prior.actor,prior.units,prior.note) IS DISTINCT FROM (who,units_value,note_value) THEN
+            RAISE EXCEPTION 'This visit already has its signed operating report' USING ERRCODE='WF409'; END IF;
+        RETURN webos_accounting.shared_details(wanted);
+    END IF;
+    SELECT signed_at INTO second_signed FROM webos_accounting.shared_service_party WHERE (service,side)=(wanted,'partner');
+    SELECT r.accepted INTO completion FROM webos_field_service.visit_receipt r
+       JOIN webos_exchange.revision_info i ON i.revision=r.accepted
+       JOIN webos_files.revision f ON (f.subject,f.id,f.ordinal)=(i.subject,i.id,i.ordinal)
+       WHERE r.assignment=assignment_id AND f.actor=who AND f.accepted_at>=second_signed;
+    IF completion IS NULL THEN
+        RAISE EXCEPTION 'Both towns must sign before the operator completes the original Field Service visit' USING ERRCODE='WF409'; END IF;
+    INSERT INTO webos_accounting.shared_service_report(service,side,edition,actor,units,note)
+       VALUES(wanted,v.side,completion,who,units_value,note_value);
+    RETURN webos_accounting.shared_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.shared_confirm(wanted uuid,proof text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.shared_actor('replace'); s webos_accounting.shared_service; p webos_accounting.shared_service_party;
+    allocation jsonb; prior webos_accounting.shared_service_approval;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    s:=webos_accounting.shared_access(wanted,who);
+    p:=webos_accounting.shared_party(s,who,'council');
+    allocation:=webos_accounting.shared_allocation(s);
+    IF allocation IS NULL OR allocation->>'digest' IS DISTINCT FROM proof THEN
+        RAISE EXCEPTION 'Review both exact signed visit reports and their allocation' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO prior FROM webos_accounting.shared_service_approval WHERE (service,side)=(wanted,p.side);
+    IF FOUND THEN
+        IF (prior.actor,prior.digest) IS DISTINCT FROM (who,proof) THEN
+            RAISE EXCEPTION 'This council already signed a different allocation' USING ERRCODE='WF409'; END IF;
+    ELSE
+        INSERT INTO webos_accounting.shared_service_approval(service,side,actor,digest) VALUES(wanted,p.side,who,proof);
+    END IF;
+    RETURN webos_accounting.shared_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.shared_accounts(wanted uuid,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.shared_actor('read'); s webos_accounting.shared_service; p webos_accounting.shared_service_party;
+    f webos_files.current_app_project;
+BEGIN
+    s:=webos_accounting.shared_access(wanted,who);
+    p:=webos_accounting.shared_party(s,who,'council');
+    f:=webos_accounting.tender_source(who,p.business,project_id,expected,'accounting/1-json-1');
+    RETURN (SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.local_id,'name',coalesce(b.profile->>'name',b.local_id),
+      'accounts',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',r.id,'name',r.fields->>'name',
+             'purpose',CASE r.fields->>'type' WHEN 'otherCurrentAsset' THEN 'wallet' ELSE 'expense' END)
+              ORDER BY r.fields->>'name'),'[]')
+        FROM webos_accounting.record r WHERE (r.book,r.collection)=(b.book,'accounts')
+        AND r.fields->>'type' IN ('expense','otherExpense','cogs','otherCurrentAsset') AND coalesce((r.fields->>'active')::boolean,true)))
+      ORDER BY b.position),'[]') FROM webos_accounting.tender_books(f,s.currency) b);
+END $$;
+
+CREATE FUNCTION webos_accounting.shared_check_accounts(b webos_accounting.book,service_id text,fee_id text,wallet_id text)
+RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT b.book IS NOT NULL AND service_id<>fee_id AND (SELECT count(*)=3
+      FROM webos_accounting.record r WHERE (r.book,r.collection)=(b.book,'accounts') AND coalesce((r.fields->>'active')::boolean,true)
+      AND ((r.id IN (service_id,fee_id) AND r.fields->>'type' IN ('expense','otherExpense','cogs'))
+           OR (r.id,r.fields->>'type')=(wallet_id,'otherCurrentAsset')))
+$$;
+
+CREATE FUNCTION webos_accounting.shared_bind_ledger(wanted uuid,project_id uuid,expected text,book_id text,
+    expense_id text,fee_id text,wallet_id text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.shared_actor('replace'); s webos_accounting.shared_service; p webos_accounting.shared_service_party;
+    prior webos_accounting.shared_service_ledger; f webos_files.current_app_project; b webos_accounting.book;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    s:=webos_accounting.shared_access(wanted,who);
+    p:=webos_accounting.shared_party(s,who,'council');
+    SELECT * INTO prior FROM webos_accounting.shared_service_ledger WHERE (service,side)=(wanted,p.side);
+    IF FOUND THEN
+        IF (prior.item,prior.book,prior.expense,prior.fee,prior.wallet,
+            (SELECT token FROM webos_exchange.revision_info WHERE revision=prior.original))
+        IS DISTINCT FROM (project_id,book_id,expense_id,fee_id,wallet_id,expected) THEN
+            RAISE EXCEPTION 'This town already has its original ledger route' USING ERRCODE='WF409'; END IF;
+        RETURN webos_accounting.shared_details(wanted);
+    END IF;
+    f:=webos_accounting.tender_source(who,p.business,project_id,expected,'accounting/1-json-1');
+    SELECT * INTO b FROM webos_accounting.tender_books(f,s.currency) x WHERE x.local_id=book_id;
+    IF NOT webos_accounting.shared_check_accounts(b,expense_id,fee_id,wallet_id) THEN
+        RAISE EXCEPTION 'Choose separate service and settlement expense accounts and a wallet carrying account' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_teams.bind_app_project(p.business,f.id,expected,'accounting/1-json-1');
+    INSERT INTO webos_accounting.shared_service_ledger VALUES(wanted,p.side,f.id,webos_exchange.reference(f.subject,f.id,f.ordinal),
+        book_id,expense_id,fee_id,wallet_id);
+    RETURN webos_accounting.shared_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.shared_attach(wanted uuid,reference_value text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.shared_actor('replace'); s webos_accounting.shared_service; p webos_accounting.shared_service_party;
+    l webos_accounting.shared_service_ledger; op webos_ledger.operations; prior webos_accounting.shared_service_payment;
+    approved timestamptz; allocation jsonb; principal_value bigint; amount_minor bigint; fee_minor numeric;
+    f webos_files.current_app_project; b webos_accounting.book; lines jsonb; journal jsonb; accepted bigint; paid_day date;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    s:=webos_accounting.shared_access(wanted,who);
+    p:=webos_accounting.shared_party(s,who,'treasurer');
+    SELECT * INTO prior FROM webos_accounting.shared_service_payment WHERE (service,side)=(wanted,p.side);
+    IF FOUND THEN
+        IF (SELECT reference FROM webos_ledger.operations WHERE seq=prior.operation) IS DISTINCT FROM reference_value THEN
+            RAISE EXCEPTION 'This town already recorded its original Ledger payment' USING ERRCODE='WF409'; END IF;
+        RETURN webos_accounting.shared_details(wanted);
+    END IF;
+    SELECT max(signed_at) INTO approved FROM webos_accounting.shared_service_approval WHERE service=wanted HAVING count(*)=2;
+    SELECT * INTO l FROM webos_accounting.shared_service_ledger WHERE (service,side)=(wanted,p.side);
+    allocation:=webos_accounting.shared_allocation(s)->p.side;
+    principal_value:=(allocation->>'cc')::bigint;
+    amount_minor:=(allocation->>'minor')::bigint;
+    IF approved IS NULL OR l.item IS NULL OR coalesce(principal_value,0)<=0 THEN
+        RAISE EXCEPTION 'A payable allocation needs both council approvals and this town’s Accounting route' USING ERRCODE='WF409'; END IF;
+    SELECT o.* INTO op FROM webos_ledger.operations o JOIN webos_business.transfer_signature t ON t.operation=o.seq
+        WHERE o.reference=reference_value AND (o.subject,o.kind,o.status,o.amount,t.signer,t.purpose)=
+        ('party:'||p.business,'transfer','posted',principal_value,who,webos_accounting.shared_purpose(wanted,p.side))
+        AND o.created_at>=floor(extract(epoch FROM approved))
+        AND EXISTS(SELECT FROM webos_ledger.movements m WHERE (m.operation,m.source,m.destination,m.amount)=
+            (o.seq,'regular:party:'||p.business,'regular:party:'||s.enterprise,principal_value))
+        AND (o.transfer_fee=0 OR EXISTS(SELECT FROM webos_ledger.movements m WHERE (m.operation,m.source,m.destination,m.amount)=
+            (o.seq,'regular:party:'||p.business,'treasury',o.transfer_fee)));
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Enter a posted Ledger transfer you signed for this town, provider, amount and purpose' USING ERRCODE='WF409'; END IF;
+    IF EXISTS(SELECT FROM webos_accounting.shared_service_payment WHERE operation=op.seq) THEN
+        RAISE EXCEPTION 'This Ledger transfer was already recorded' USING ERRCODE='WF409'; END IF;
+    f:=webos_accounting.tender_source(p.council,p.business,l.item,NULL,'accounting/1-json-1');
+    SELECT * INTO b FROM webos_accounting.tender_books(f,s.currency) x WHERE x.local_id=l.book;
+    paid_day:=(to_timestamp(op.created_at) AT TIME ZONE 'UTC')::date;
+    IF NOT webos_accounting.shared_check_accounts(b,l.expense,l.fee,l.wallet)
+       OR coalesce(b.backup_header#>>'{settings,closeDate}','')>=paid_day::text THEN
+        RAISE EXCEPTION 'The signed account mapping or original payment date is closed' USING ERRCODE='WF409'; END IF;
+    fee_minor:=CASE s.currency WHEN 'JPY' THEN round(op.transfer_fee::numeric/s.cc_per_unit)*100
+        ELSE round(op.transfer_fee::numeric*100/s.cc_per_unit) END;
+    IF fee_minor+amount_minor>9007199254740991 THEN
+        RAISE EXCEPTION 'The allocation and fee exceed the original book’s supported balance' USING ERRCODE='WF409'; END IF;
+    lines:=jsonb_build_array(webos_accounting.tender_line(l.expense,amount_minor,'Signed allocation for completed work'));
+    IF fee_minor>0 THEN
+        lines:=lines||jsonb_build_array(webos_accounting.tender_line(l.fee,fee_minor::bigint,'Regular CC transfer fee'));
+    END IF;
+    lines:=lines||jsonb_build_array(webos_accounting.tender_line(l.wallet,-(amount_minor+fee_minor)::bigint,'Ledger '||op.reference));
+    journal:=jsonb_build_object('id','shared-service-'||wanted||'-'||p.side,'num','SERVICE-'||wanted||'-'||p.side,
+        'type','journal','date',paid_day,'memo',s.title||' · '||op.reference,'lines',lines);
+    INSERT INTO webos_accounting.shared_service_payment(service,side,operation,signer,principal,fee,native_amount,native_fee,journal)
+       VALUES(wanted,p.side,op.seq,who,principal_value,op.transfer_fee,amount_minor,fee_minor::bigint,journal);
+    accepted:=webos_accounting.tender_write(f,b,journal,who);
+    UPDATE webos_accounting.shared_service_payment SET accounting=accepted WHERE (service,side)=(wanted,p.side);
+    RETURN webos_accounting.shared_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.shared_keep_journals() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    IF EXISTS(SELECT FROM webos_accounting.shared_service_payment p
+       JOIN webos_accounting.shared_service_ledger l USING(service,side)
+       JOIN webos_accounting.shared_service_party t USING(service,side)
+       JOIN webos_accounting.shared_service s ON s.id=p.service
+       WHERE (t.council,l.item)=(NEW.subject,NEW.id) AND NOT EXISTS(
+          SELECT FROM webos_accounting.snapshot x JOIN webos_accounting.book b USING(snapshot)
+          JOIN webos_accounting.record r ON (r.book,r.collection,r.id)=(b.book,'txns',p.journal->>'id')
+          WHERE (x.owner_subject,x.item,x.ordinal,b.local_id)=(NEW.subject,NEW.id,NEW.ordinal,l.book)
+            AND coalesce(b.backup_header#>>'{settings,currency}','USD')=s.currency
+            AND r.fields-ARRAY['attachments','createdAt','updatedAt']=p.journal-ARRAY['id','lines']
+            AND (SELECT jsonb_agg(n.fields||jsonb_build_object('accountId',n.account,'debit',n.debit,'credit',n.credit)
+                     ORDER BY n.position) FROM webos_accounting.journal_line n WHERE (n.book,n.txn)=(b.book,r.id))=p.journal->'lines'))
+    THEN RAISE EXCEPTION 'Keep the signed service settlement in its original Accounting book' USING ERRCODE='WF409'; END IF;
+    RETURN NEW;
+END $$;
+
+CREATE TRIGGER shared_keep_journals AFTER INSERT ON webos_files.revision
+FOR EACH ROW WHEN (NEW.codec='accounting/1-json-1') EXECUTE FUNCTION webos_accounting.shared_keep_journals();
+
+REVOKE ALL ON webos_accounting.shared_service,webos_accounting.shared_service_party,webos_accounting.shared_service_visit,
+    webos_accounting.shared_service_report,webos_accounting.shared_service_approval,webos_accounting.shared_service_ledger,
+    webos_accounting.shared_service_payment FROM PUBLIC;
+
+DO $$
+DECLARE entry regprocedure;
+BEGIN
+    FOR entry IN SELECT p.oid::regprocedure FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+       WHERE n.nspname='webos_accounting' AND starts_with(p.proname,'shared_') LOOP
+        EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC',entry);
+    END LOOP;
+END $$;
+
+GRANT EXECUTE ON FUNCTION webos_accounting.shared_list(),webos_accounting.shared_details(uuid),webos_accounting.shared_pdf(uuid),
+    webos_accounting.shared_options(uuid,uuid,text),webos_accounting.shared_offer(uuid,uuid,uuid,text,jsonb),
+    webos_accounting.shared_partner_options(uuid,uuid),webos_accounting.shared_accept(uuid,uuid,text,text),
+    webos_accounting.shared_report(uuid,uuid,bigint,text),webos_accounting.shared_confirm(uuid,text),
+    webos_accounting.shared_accounts(uuid,uuid,text),webos_accounting.shared_bind_ledger(uuid,uuid,text,text,text,text,text),
+    webos_accounting.shared_attach(uuid,text) TO :"files_role";
+
+COMMIT;

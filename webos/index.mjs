@@ -32,6 +32,8 @@ export function mount(host) {
       installProcurementTenders(studio,context,controller.signal,manifest.id);
       const {installConsignments} = await import('./consignments.mjs');
       installConsignments(studio,context,controller.signal,manifest.id);
+      const {installSharedServices} = await import('./shared-services.mjs');
+      installSharedServices(studio,context,controller.signal,manifest.id);
     }).catch(error => {
       if (!controller.signal.aborted && ![403,404].includes(error.status))
         console.warn('Procurement tenders unavailable.',error.message);

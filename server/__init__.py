@@ -70,6 +70,23 @@ TENDER_FIELDS = {
 }
 TENDER_READS = ('tender-list', 'tender-details', 'tender-prepare', 'tender-records', 'tender-contracts',
                 'tender-works', 'tender-accounts', 'tender-pdf')
+SHARED_SOURCE = ('project', 'revision')
+SHARED_FIELDS = {
+    'shared-list': (),
+    'shared-details': ('service',),
+    'shared-pdf': ('service',),
+    'shared-options': ('team', *SHARED_SOURCE),
+    'shared-offer': ('service', 'team', *SHARED_SOURCE, 'terms'),
+    'shared-partner-options': ('service', 'team'),
+    'shared-accept': ('service', 'team', 'treasurer', 'digest'),
+    'shared-report': ('service', 'assignment', 'units', 'note'),
+    'shared-confirm': ('service', 'digest'),
+    'shared-accounts': ('service', *SHARED_SOURCE),
+    'shared-bind-ledger': ('service', *SHARED_SOURCE, 'book', 'expense', 'fee', 'wallet'),
+    'shared-attach': ('service', 'reference'),
+}
+SHARED_READS = ('shared-list', 'shared-details', 'shared-pdf', 'shared-options', 'shared-partner-options',
+                'shared-accounts')
 
 
 def identifier(value):
@@ -202,6 +219,59 @@ def tender_request(store, principal, request):
     return result
 
 
+def shared_terms(value):
+    if not isinstance(value, dict):
+        raise Denied('Review the shared service agreement')
+    exact(value, ('partner', 'enterprise', 'operator', 'treasurer', 'rate', 'hostVisit', 'partnerVisit',
+                  'contract', 'document', 'pdf', 'unit'))
+    if not isinstance(value['pdf'], str) or not re.fullmatch(r'[a-f0-9]{64}', value['pdf']):
+        raise Denied('Choose the original agreement PDF')
+    return Jsonb({
+        **{field: tender_person(value[field]) for field in ('partner', 'operator', 'treasurer')},
+        **{field: identifier(value[field]) for field in ('enterprise', 'hostVisit', 'partnerVisit')},
+        **{field: tender_text(value[field], 160) for field in ('contract', 'document')},
+        'pdf': value['pdf'],
+        'rate': integer(value['rate'], 1, 1_000_000),
+        'unit': tender_text(value['unit'], 80),
+    })
+
+
+def shared_value(request, field):
+    value = request[field]
+    if field in ('service', 'team', 'project', 'assignment'):
+        return UUID(identifier(value))
+    if field == 'revision':
+        return project_revision(identifier(request['project']), value)
+    if field == 'terms':
+        return shared_terms(value)
+    if field == 'units':
+        return integer(value, 1, 1_000_000)
+    if field == 'treasurer':
+        return tender_person(value)
+    if field == 'digest':
+        if isinstance(value, str) and re.fullmatch(r'[a-f0-9]{64}', value):
+            return value
+        raise Denied('Review the exact signed evidence')
+    return tender_text(value, 1000 if field == 'note' else 160)
+
+
+def shared_request(store, principal, request):
+    if principal.kind != 'registered':
+        raise Denied('Sign in for shared services')
+    operation = request['operation']
+    fields = SHARED_FIELDS[operation]
+    exact(request, ('resource', 'operation', *fields))
+    values = tuple(shared_value(request, field) for field in fields)
+    transaction = store.tree if operation in SHARED_READS else store.mutation
+    command = operation.replace('-', '_')
+    placeholders = ','.join('%s' for _ in fields)
+    with transaction(principal) as db:
+        result, = db.execute(f'SELECT webos_accounting.{command}({placeholders})', values).fetchone()
+    if operation == 'shared-attach' and store.on_project_activity:
+        store.on_project_activity(principal)
+    return result
+
+
 def project_receipt(row):
     project, title, revision, digest, size = row[:5]
     return {'id': str(project), 'title': title, 'acceptedRevision': revision, 'sha256': digest, 'bytes': size}
@@ -254,6 +324,8 @@ def dispatch(store, principal, request):
         return budget_request(store, principal, request)
     if op in TENDER_FIELDS:
         return tender_request(store, principal, request)
+    if op in SHARED_FIELDS:
+        return shared_request(store, principal, request)
     if op not in ('undo-statement', 'undo-app-statement'):
         raise Denied('Unknown Accounting operation')
     catalog = op == 'undo-app-statement'
