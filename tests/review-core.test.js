@@ -228,6 +228,17 @@ describe('credits from a closed period', () => {
   });
 });
 
+it('uses the posted journal line description in the account register', async () => {
+  const { postings } = await import('../src/lib/txn.js');
+  const posted = postings({ type: 'journal', lines: [
+    { accountId: 'inventory', credit: 600, description: 'Cooler spoilage' },
+    { accountId: 'variance', debit: 600, desc: 'Native line text', description: 'Older imported text' },
+  ] }, 'accrual', {});
+  expect(posted.map(line => [line.amount, line.memo])).toEqual([
+    [-600, 'Cooler spoilage'], [600, 'Native line text'],
+  ]);
+});
+
 describe('aging and balances with journal entries to A/R and A/P', () => {
   it('tie to the ledger', async () => {
     const { makeBooks } = await import('./helpers/books.js');

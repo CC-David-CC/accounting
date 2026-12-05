@@ -345,7 +345,7 @@ export function accrualPostings(t, ctx = {}) {
       for (const line of t.lines || []) {
         const amount = Math.round(line.debit || 0) - Math.round(line.credit || 0);
         if (!amount || !line.accountId) continue;
-        out.push({ accountId: line.accountId, amount, contactId: line.contactId || null, memo: line.desc || '' });
+        out.push({ accountId: line.accountId, amount, contactId: line.contactId || null, memo: line.desc ?? line.description ?? '' });
       }
       return out;
     }

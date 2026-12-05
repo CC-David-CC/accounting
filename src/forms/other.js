@@ -262,7 +262,7 @@ export function openJournalForm({ id = null, draft = null, onSaved = null } = {}
       } }); return picker.root; } },
       { key: 'debit', label: 'Debits', width: '130px', align: 'right', cell: amountCell('debit') },
       { key: 'credit', label: 'Credits', width: '130px', align: 'right', cell: amountCell('credit') },
-      { key: 'desc', label: 'Description', cell: (line, row) => { const i = textInput({ value: line.desc || '', ariaLabel: `Description, line ${row.index + 1}` }); i.addEventListener('input', () => { line.desc = i.value; row.changed(); }); return i; } },
+      { key: 'desc', label: 'Description', cell: (line, row) => { const i = textInput({ value: line.desc ?? line.description ?? '', ariaLabel: `Description, line ${row.index + 1}` }); i.addEventListener('input', () => { line.desc = i.value; row.changed(); }); return i; } },
       { key: 'name', label: 'Name', width: '20%', cell: (line, row) => contactPicker({ kind: 'any', value: line.contactId, ariaLabel: `Name, line ${row.index + 1}`, onChange: (v) => { line.contactId = v; row.changed(); } }).root },
     ],
   });
