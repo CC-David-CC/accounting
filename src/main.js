@@ -78,6 +78,7 @@ route('rules', lazy(() => import('./views/rules.js'), 'renderRules'));
 route('reconcile', lazy(() => import('./views/reconcile.js'), 'renderReconcile'));
 route('reports', lazy(reports, 'renderReportList'));
 route('report', lazy(reports, 'renderReport'));
+route('household-budget', lazy(() => import('./views/budget.js'), 'renderBudget'));
 route('recurring', lazy(misc, 'renderRecurring'));
 route('sales-tax', lazy(misc, 'renderSalesTax'));
 route('audit', lazy(misc, 'renderAudit'));

@@ -29,7 +29,8 @@ export function renderReportList(main) {
   const favList = REPORTS.filter((r) => favs.has(r.id));
   swap(main, el('div.page', {},
     pageHead({ title: 'Reports', crumbs: [['Reports']] }),
-    el('div.toolbar', {}, searchBox({ value: st.q, placeholder: 'Type report name here', label: 'Find a report', onInput: (v) => { st.q = v; renderReportList(main); main.querySelector('input[type="search"]')?.focus(); } })),
+    el('div.toolbar', {}, searchBox({ value: st.q, placeholder: 'Type report name here', label: 'Find a report', onInput: (v) => { st.q = v; renderReportList(main); main.querySelector('input[type="search"]')?.focus(); } }),
+      el('a.btn', { href: '#/household-budget' }, 'Household budget')),
     !q && favList.length ? el('section.report-group', { 'aria-labelledby': 'rg-fav' }, el('h2', { id: 'rg-fav' }, 'Favorites'), el('ul.report-items', {}, favList.map(item))) : null,
     groups.map((g, i) => {
       const items = list.filter((r) => r.group === g);

@@ -44,6 +44,7 @@ export const DEFAULT_SETTINGS = {
   invoiceStart: 1001,
   invoiceMessage: 'Thank you for your business.',
   favoriteReports: ['pnl', 'bs', 'arAging'],
+  monthlyBudgets: {},
   onboarded: false,
 };
 
@@ -186,7 +187,8 @@ export class Store {
   }
 
   hasCurrencyActivity() {
-    return this.txns.size > 0 || this.bankLines.size > 0 || this.recons.size > 0 || this.items.size > 0 || this.recurring.size > 0;
+    return this.txns.size > 0 || this.bankLines.size > 0 || this.recons.size > 0 || this.items.size > 0 || this.recurring.size > 0
+      || Object.values(this.settings.monthlyBudgets ?? {}).some(rows => Array.isArray(rows) && rows.length);
   }
 
   // --------------------------------------------------------- new company
@@ -257,6 +259,7 @@ export class Store {
 
   /** Accounts in use by a transaction, a recurring template, a rule, an item, or a sub-account cannot be deleted, only made inactive. */
   accountInUse(id) {
+    if (Object.values(this.settings.monthlyBudgets ?? {}).some(rows => Array.isArray(rows) && rows.some(row => row?.account === id))) return true;
     if (this.ledger('accrual').accountIndex.has(id) && this.ledger('accrual').sumAccount(id) !== 0) return true;
     const refers = (t) => !!t && (t.accountId === id || t.depositToId === id || t.fromId === id || t.toId === id || t.ccAccountId === id || t.bankAccountId === id || t.cashBackAccountId === id
       || (t.lines || []).some((l) => l.accountId === id));

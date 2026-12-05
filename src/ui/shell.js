@@ -37,10 +37,10 @@ const ROUTE_GROUP = {
   expenses: 'expenses', bills: 'expenses', vendors: 'expenses', vendor: 'expenses',
   sales: 'sales', invoices: 'sales', estimates: 'sales', customers: 'sales', customer: 'sales', items: 'sales',
   'sales-tax': 'tax',
-  reports: 'reports', report: 'reports',
+  reports: 'reports', report: 'reports', 'household-budget': 'reports',
 };
 
-const ROUTE_LINK = { register: 'accounts', customer: 'customers', vendor: 'vendors', report: 'reports' };
+const ROUTE_LINK = { register: 'accounts', customer: 'customers', vendor: 'vendors', report: 'reports', 'household-budget': 'reports' };
 
 const LS_PANEL = 'bookkeeping:panel';
 
