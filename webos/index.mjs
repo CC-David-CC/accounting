@@ -18,7 +18,7 @@ async function undoStatement({files, path, project, acceptedRevision, dirty}, {b
 export function mount(host) {
   const studio = mountBinaryStudio(host, {
     name:manifest.name, extension:manifest.extension, openExtensions:[manifest.extension],
-    browserSession:true, scopedStorage:true, projectStore, savedProjectCommand:undoStatement,
+    browserSession:true, scopedStorage:true, projectStore, branchApp:manifest.id, savedProjectCommand:undoStatement,
   });
   return installBusinessBooks(studio,host,'accounting');
 }
