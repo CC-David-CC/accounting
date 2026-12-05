@@ -44,6 +44,8 @@ export function mount(host) {
       installJointVentures(studio,context,controller.signal,manifest.id);
       const {installCargoClaims} = await import('./cargo-claims.mjs');
       installCargoClaims(studio,context,controller.signal,manifest.id);
+      const {installVendorBillReview} = await import('./vendor-bill-review.mjs');
+      installVendorBillReview(studio,context,controller.signal,manifest.id);
       const {installRestrictedGrants} = await import('./restricted-grants.mjs');
       installRestrictedGrants(studio,context,controller.signal,manifest.id);
     }).catch(error => {
