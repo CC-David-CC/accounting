@@ -7,9 +7,13 @@ import re
 import threading
 import time
 
+from datetime import date
 from uuid import UUID
 
-from webos_storage.policy import Denied, exact, parts
+from aiohttp import web
+import psycopg
+
+from webos_storage.policy import Denied, exact, integer, parts
 
 
 MAX_PROJECT_BYTES = 32 * 1024 * 1024
@@ -18,6 +22,31 @@ PROJECT_FIELDS = {
     'project-open': ('project', 'expectedRevision'),
     'project-save': ('project', 'title', 'expectedRevision', 'data'),
 }
+BUDGET_FIELDS = {
+    'budget-list': (),
+    'budget-start': ('target', 'team', 'item', 'expected', 'title', 'starts', 'ends'),
+    'budget-open': ('target',),
+    'budget-accounts': ('target',),
+    'budget-contract-options': ('target', 'item', 'expected'),
+    'budget-add-contract': ('target', 'record', 'scope', 'item', 'expected', 'contractKey', 'kind'),
+    'budget-add-line': ('target', 'line', 'scope', 'title', 'currency', 'amount', 'book', 'expense', 'cash',
+                        'grant', 'restriction', 'eligible'),
+    'budget-adopt': ('target', 'requestId', 'resolution'),
+    'budget-propose': ('target', 'commitment', 'line', 'contract', 'principal', 'due', 'purpose', 'payee'),
+    'budget-authorize': ('target', 'commitment', 'requestId', 'fee'),
+    'budget-posting-choices': ('target', 'line', 'commitment'),
+    'budget-post': ('target', 'posting', 'line', 'commitment', 'source'),
+    'budget-report': ('target', 'requestId', 'recipient'),
+}
+BUDGET_READS = ('budget-list', 'budget-open', 'budget-accounts', 'budget-contract-options', 'budget-posting-choices')
+BUDGET_UUID_FIELDS = ('target', 'team', 'item', 'record', 'scope', 'line', 'grant', 'requestId',
+                      'commitment', 'contract', 'posting')
+BUDGET_TEXT_LIMITS = {'title': 120, 'contractKey': 160, 'currency': 3, 'kind': 5, 'book': 160, 'expense': 160,
+                      'cash': 160, 'restriction': 160, 'resolution': 2000, 'purpose': 500, 'payee': 42,
+                      'source': 180, 'recipient': 41}
+# The budget functions reserve these SQL states for fixed, user-facing messages.
+BUDGET_ERRORS = {'WB403': web.HTTPForbidden, 'WB404': web.HTTPNotFound, 'WB409': web.HTTPConflict,
+                 'WB422': web.HTTPUnprocessableEntity}
 
 
 def identifier(value):
@@ -30,6 +59,52 @@ def project_revision(project, revision):
     if not isinstance(revision, str) or not re.fullmatch(re.escape(project) + r'\.[1-9][0-9]{0,18}', revision):
         raise Denied('Expected the accepted Accounting project revision')
     return revision
+
+
+def budget_value(request, field):
+    value = request[field]
+    if value is None and (field in ('grant', 'book', 'expense', 'cash', 'restriction', 'payee')
+                          or (field == 'commitment' and request['operation'] in ('budget-post', 'budget-posting-choices'))):
+        return None
+    if field in BUDGET_UUID_FIELDS:
+        return UUID(identifier(value))
+    if field == 'expected':
+        return project_revision(identifier(request['item']), value)
+    if field in ('amount', 'principal', 'fee'):
+        return integer(value, 0 if field == 'fee' else 1, 9_007_199_254_740_991)
+    if field in ('starts', 'ends', 'due'):
+        if not isinstance(value, str) or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', value):
+            raise Denied('Choose a valid fiscal date')
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            raise Denied('Choose a valid fiscal date') from None
+    if field == 'eligible':
+        if not isinstance(value, list) or len(value) > 100:
+            raise Denied('Choose up to 100 eligible contracts')
+        return [UUID(identifier(item)) for item in value]
+    if not isinstance(value, str) or value != value.strip() or not 0 < len(value) <= BUDGET_TEXT_LIMITS[field]:
+        raise Denied('Check the town budget form')
+    return value
+
+
+def budget_request(store, principal, request):
+    op = request['operation']
+    fields = BUDGET_FIELDS[op]
+    exact(request, ('resource', 'operation', *fields))
+    values = tuple(budget_value(request, field) for field in fields)
+    command = op.replace('-', '_')
+    placeholders = ','.join('%s' for _ in fields)
+    transaction = store.tree if op in BUDGET_READS else store.mutation
+    try:
+        with transaction(principal) as db:
+            result, = db.execute(f'SELECT webos_accounting.{command}({placeholders})', values).fetchone()
+    except psycopg.Error as error:
+        public = BUDGET_ERRORS.get(error.sqlstate)
+        if public is None:
+            raise
+        raise public(text=error.diag.message_primary) from error
+    return result
 
 
 def project_receipt(row):
@@ -80,6 +155,8 @@ def dispatch(store, principal, request):
         raise Denied('Unknown Accounting operation')
     if op in PROJECT_FIELDS:
         return project_request(store, principal, request)
+    if op in BUDGET_FIELDS:
+        return budget_request(store, principal, request)
     if op not in ('undo-statement', 'undo-app-statement'):
         raise Denied('Unknown Accounting operation')
     catalog = op == 'undo-app-statement'

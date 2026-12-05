@@ -1,5 +1,6 @@
 import {createAppProjectStore, mountBinaryStudio} from './binary-studio.mjs';
 import {installBusinessBooks} from './business-books.mjs';
+import {installTownBudgets} from './public-budget.mjs';
 import manifest from './app.json' with {type:'json'};
 
 const projectStore = createAppProjectStore({resource:'accounting', name:manifest.name, maxBytes:32 * 1024 * 1024});
@@ -20,5 +21,6 @@ export function mount(host) {
     name:manifest.name, extension:manifest.extension, openExtensions:[manifest.extension],
     browserSession:true, scopedStorage:true, projectStore, branchApp:manifest.id, savedProjectCommand:undoStatement,
   });
+  installTownBudgets(studio,host);
   return installBusinessBooks(studio,host,'accounting');
 }

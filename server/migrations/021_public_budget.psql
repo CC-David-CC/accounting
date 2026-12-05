@@ -1,0 +1,650 @@
+BEGIN;
+
+CREATE TABLE webos_accounting.public_budget (
+    id uuid PRIMARY KEY,
+    business uuid NOT NULL REFERENCES webos_business.workspace,
+    owner_subject text NOT NULL REFERENCES webos_identity.subject,
+    item uuid NOT NULL,
+    origin bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    title text NOT NULL,
+    starts date NOT NULL,
+    ends date NOT NULL CHECK (ends>=starts),
+    UNIQUE (business,title,starts)
+);
+CREATE TABLE webos_accounting.budget_contract (
+    id uuid PRIMARY KEY,
+    budget uuid NOT NULL REFERENCES webos_accounting.public_budget,
+    scope uuid NOT NULL,
+    source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    contract text NOT NULL,
+    kind text NOT NULL CHECK(kind IN ('work','grant')),
+    title text NOT NULL,
+    currency text NOT NULL CHECK(currency ~ '^([A-Z]{3}|CC)$'),
+    amount bigint NOT NULL CHECK(amount BETWEEN 1 AND 9007199254740991),
+    UNIQUE(budget,id),
+    UNIQUE(budget,source,contract,kind)
+);
+CREATE TABLE webos_accounting.appropriation (
+    id uuid PRIMARY KEY,
+    budget uuid NOT NULL REFERENCES webos_accounting.public_budget,
+    scope uuid NOT NULL,
+    title text NOT NULL,
+    currency text NOT NULL CHECK(currency ~ '^([A-Z]{3}|CC)$'),
+    ceiling bigint NOT NULL CHECK(ceiling BETWEEN 1 AND 9007199254740991),
+    book text,
+    expense_account text,
+    cash_account text,
+    grant_contract uuid,
+    restriction_account text,
+    UNIQUE(budget,id),
+    UNIQUE(budget,grant_contract),
+    FOREIGN KEY(budget,grant_contract) REFERENCES webos_accounting.budget_contract(budget,id),
+    CHECK ((currency='CC' AND book IS NULL AND expense_account IS NULL AND cash_account IS NULL AND restriction_account IS NULL)
+        OR (currency<>'CC' AND book IS NOT NULL AND expense_account IS NOT NULL AND cash_account IS NOT NULL)),
+    CHECK (currency='CC' OR (grant_contract IS NOT NULL)=(restriction_account IS NOT NULL))
+);
+CREATE TABLE webos_accounting.budget_eligibility (
+    budget uuid NOT NULL,
+    line uuid NOT NULL,
+    contract uuid NOT NULL,
+    PRIMARY KEY(line,contract),
+    FOREIGN KEY(budget,line) REFERENCES webos_accounting.appropriation(budget,id),
+    FOREIGN KEY(budget,contract) REFERENCES webos_accounting.budget_contract(budget,id)
+);
+CREATE TABLE webos_accounting.budget_adoption (
+    budget uuid PRIMARY KEY REFERENCES webos_accounting.public_budget,
+    request_id uuid NOT NULL UNIQUE,
+    signer text NOT NULL REFERENCES webos_identity.subject,
+    resolution text NOT NULL,
+    adopted_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_accounting.budget_commitment (
+    id uuid PRIMARY KEY,
+    budget uuid NOT NULL REFERENCES webos_accounting.budget_adoption,
+    line uuid NOT NULL,
+    contract uuid NOT NULL,
+    requested_by text NOT NULL REFERENCES webos_identity.subject,
+    requested_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    principal bigint NOT NULL CHECK(principal BETWEEN 1 AND 9007199254740991),
+    due date NOT NULL,
+    purpose text NOT NULL,
+    payee text REFERENCES webos_identity.subject,
+    FOREIGN KEY(budget,line) REFERENCES webos_accounting.appropriation(budget,id),
+    FOREIGN KEY(budget,contract) REFERENCES webos_accounting.budget_contract(budget,id)
+);
+CREATE TABLE webos_accounting.budget_authorization (
+    commitment uuid PRIMARY KEY REFERENCES webos_accounting.budget_commitment,
+    request_id uuid NOT NULL UNIQUE,
+    signer text NOT NULL REFERENCES webos_identity.subject,
+    authorized_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    fee bigint NOT NULL CHECK(fee>=0)
+);
+CREATE TABLE webos_accounting.budget_posting (
+    id uuid PRIMARY KEY,
+    line uuid NOT NULL REFERENCES webos_accounting.appropriation,
+    commitment uuid REFERENCES webos_accounting.budget_authorization,
+    principal bigint NOT NULL CHECK(principal>0),
+    fee bigint NOT NULL CHECK(fee>=0),
+    posted_on date NOT NULL,
+    verified_by text NOT NULL REFERENCES webos_identity.subject,
+    source_reference text NOT NULL,
+    accounting_item uuid,
+    accounting_book text,
+    journal text,
+    accepted bigint REFERENCES webos_exchange.file_revision,
+    operation bigint UNIQUE REFERENCES webos_ledger.operations,
+    UNIQUE(accounting_item,accounting_book,journal),
+    CHECK ((operation IS NOT NULL AND num_nonnulls(accounting_item,accounting_book,journal,accepted)=0)
+        OR (operation IS NULL AND fee=0 AND num_nonnulls(accounting_item,accounting_book,journal,accepted)=4)),
+    CHECK (commitment IS NOT NULL OR fee=0)
+);
+CREATE TABLE webos_accounting.budget_delivery (
+    request_id uuid PRIMARY KEY,
+    budget uuid NOT NULL REFERENCES webos_accounting.budget_adoption,
+    offer uuid NOT NULL UNIQUE REFERENCES webos_exchange.offer
+);
+CREATE INDEX budget_posting_by_line ON webos_accounting.budget_posting(line,commitment);
+
+ALTER TABLE webos_accounting.public_budget ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.budget_contract ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.appropriation ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.budget_eligibility ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.budget_adoption ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.budget_commitment ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.budget_authorization ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.budget_posting ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.budget_delivery ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_accounting.budget_roles(team uuid,who text) RETURNS text[]
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT array_remove(ARRAY[
+        CASE WHEN webos_business.owns(team,who) THEN 'prepare' END,
+        CASE WHEN webos_business.allowed(team,team,who,'review') THEN 'council' END,
+        CASE WHEN webos_business.allowed(team,team,who,'pay') THEN 'treasurer' END,
+        CASE WHEN EXISTS(SELECT FROM webos_business.appointment a
+            WHERE (a.business,a.person,a.duty)=(team,who,'work') AND a.until_at IS NULL) THEN 'department' END
+    ],NULL)
+$$;
+
+CREATE FUNCTION webos_accounting.budget_access(target uuid,who text,role text DEFAULT NULL) RETURNS webos_accounting.public_budget
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE b webos_accounting.public_budget; roles text[];
+BEGIN
+    SELECT * INTO b FROM webos_accounting.public_budget WHERE id=target;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Public budget access required' USING ERRCODE='WB403'; END IF;
+    roles:=webos_accounting.budget_roles(b.business,who);
+    IF cardinality(roles)=0 OR (role IS NOT NULL AND NOT role=ANY(roles)) THEN
+        RAISE EXCEPTION 'The current town appointment does not authorize this action' USING ERRCODE='WB403'; END IF;
+    RETURN b;
+END $$;
+
+CREATE FUNCTION webos_accounting.budget_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read');
+BEGIN
+    RETURN jsonb_build_object(
+        'towns',coalesce((SELECT jsonb_agg(jsonb_build_object('id',b.id,'name',b.name) ORDER BY b.name)
+          FROM webos_business.workspace w JOIN webos_teams.business b ON b.id=w.business WHERE webos_business.owns(b.id,who)),'[]'),
+        'budgets',coalesce((SELECT jsonb_agg(jsonb_build_object('id',b.id,'title',b.title,'town',t.name,'starts',b.starts,'ends',b.ends,
+            'adopted',a.budget IS NOT NULL) ORDER BY b.starts DESC,b.title)
+          FROM webos_accounting.public_budget b JOIN webos_teams.business t ON t.id=b.business
+          LEFT JOIN webos_accounting.budget_adoption a ON a.budget=b.id
+          WHERE cardinality(webos_accounting.budget_roles(b.business,who))>0),'[]'));
+END $$;
+
+CREATE FUNCTION webos_accounting.budget_start(target uuid,team uuid,item_id uuid,expected text,caption text,first_day date,last_day date)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('replace'); existing webos_accounting.public_budget; source bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF NOT webos_business.owns(team,who) THEN RAISE EXCEPTION 'Town budget preparer required' USING ERRCODE='WB403'; END IF;
+    SELECT * INTO existing FROM webos_accounting.public_budget WHERE id=target;
+    IF FOUND THEN
+        IF (existing.business,existing.owner_subject,existing.item,existing.title,existing.starts,existing.ends)
+            IS DISTINCT FROM (team,who,item_id,caption,first_day,last_day) THEN
+            RAISE EXCEPTION 'Budget reference differs' USING ERRCODE='WB409'; END IF;
+        RETURN jsonb_build_object('id',target);
+    END IF;
+    IF caption IS NULL OR length(btrim(caption)) NOT BETWEEN 1 AND 120 OR first_day IS NULL OR last_day IS NULL
+        OR last_day<first_day THEN RAISE EXCEPTION 'Name the budget and choose its period' USING ERRCODE='WB422'; END IF;
+    source:=webos_exchange.catalog_reference('accounting/1-json-1',who,item_id,expected);
+    INSERT INTO webos_accounting.public_budget VALUES(target,team,who,item_id,source,caption,first_day,last_day);
+    RETURN jsonb_build_object('id',target);
+END $$;
+
+CREATE FUNCTION webos_accounting.budget_contract_options(target uuid,item_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); b webos_accounting.public_budget:=webos_accounting.budget_access(target,who,'prepare');
+    edition bigint;
+BEGIN
+    PERFORM webos_files.require_app_project('contracts/1-json-1','read');
+    SELECT f.ordinal INTO edition FROM webos_files.current_app_project f
+        WHERE (f.subject,f.id,f.codec)=(who,item_id,'contracts/1-json-1');
+    IF NOT FOUND OR expected IS DISTINCT FROM item_id::text||'.'||edition
+        THEN RAISE EXCEPTION 'Open the current accepted Contracts project' USING ERRCODE='WB409'; END IF;
+    RETURN coalesce((SELECT jsonb_agg(jsonb_build_object('id',c.id,'title',c.title,'currency',
+        CASE coalesce(c.currency,k.default_currency) WHEN 'XCC' THEN 'CC' ELSE coalesce(c.currency,k.default_currency) END,
+        'amount',c.amount::text) ORDER BY c.title,c.id)
+        FROM webos_contracts.book k JOIN webos_contracts.contract c ON c.book=k.book
+        WHERE (k.owner_subject,k.item,k.ordinal)=(who,item_id,edition)
+            AND c.status='active' AND c.amount>0 AND coalesce(nullif(c.starts,''),b.starts::text)<=b.ends::text
+            AND coalesce(nullif(c.ends,''),b.ends::text)>=b.starts::text),'[]');
+END $$;
+
+CREATE FUNCTION webos_accounting.budget_add_contract(target uuid,record_id uuid,scope_id uuid,item_id uuid,expected text,contract_id text,kind text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; b webos_accounting.public_budget; existing webos_accounting.budget_contract; source bigint; chosen jsonb;
+    denomination text; units numeric;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    b:=webos_accounting.budget_access(target,who,'prepare');
+    SELECT * INTO existing FROM webos_accounting.budget_contract WHERE id=record_id;
+    IF FOUND THEN
+        IF (existing.budget,existing.scope,existing.contract,existing.kind) IS DISTINCT FROM (target,scope_id,contract_id,kind)
+           OR NOT EXISTS(SELECT FROM webos_exchange.file_revision f WHERE f.revision=existing.source AND f.item=item_id
+                 AND f.item::text||'.'||f.ordinal=expected) THEN
+            RAISE EXCEPTION 'Contract reference differs' USING ERRCODE='WB409'; END IF;
+        RETURN jsonb_build_object('id',record_id);
+    END IF;
+    IF EXISTS(SELECT FROM webos_accounting.budget_adoption WHERE budget=target) OR kind NOT IN ('work','grant')
+        OR NOT EXISTS(SELECT FROM webos_business.scope s WHERE (s.business,s.id)=(b.business,scope_id)) THEN
+        RAISE EXCEPTION 'Choose a department and register contracts before adopting this budget' USING ERRCODE='WB409'; END IF;
+    SELECT c INTO chosen FROM jsonb_array_elements(webos_accounting.budget_contract_options(target,item_id,expected)) c
+        WHERE c->>'id'=contract_id;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose an active contract for this period' USING ERRCODE='WB409'; END IF;
+    denomination:=chosen->>'currency';
+    units:=(chosen->>'amount')::numeric * CASE WHEN denomination='CC' THEN 1 ELSE 100 END;
+    IF denomination IS NULL OR units<>trunc(units) OR units NOT BETWEEN 1 AND 9007199254740991 THEN
+        RAISE EXCEPTION 'The contract must have an exact amount in its currency' USING ERRCODE='WB422'; END IF;
+    source:=webos_exchange.catalog_reference('contracts/1-json-1',who,item_id,expected);
+    INSERT INTO webos_accounting.budget_contract VALUES (record_id,target,scope_id,source,contract_id,kind,chosen->>'title',denomination,units::bigint);
+    RETURN jsonb_build_object('id',record_id);
+END $$;
+
+CREATE FUNCTION webos_accounting.budget_accounts(target uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); b webos_accounting.public_budget:=webos_accounting.budget_access(target,who,'prepare');
+BEGIN
+    RETURN coalesce((SELECT jsonb_agg(jsonb_build_object('id',k.local_id,'name',coalesce(k.profile->>'name','Primary book'),
+        'currency',coalesce(k.backup_header#>>'{settings,currency}','USD'),
+        'accounts',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',r.id,'name',r.fields->>'name',
+          'type',r.fields->>'type','detail',r.fields->>'detail') ORDER BY r.position),'[]')
+          FROM webos_accounting.record r WHERE r.book=k.book AND r.collection='accounts'))
+        ORDER BY k.position) FROM webos_exchange.file_revision f JOIN webos_accounting.snapshot s
+        ON (s.owner_subject,s.item,s.ordinal)=(f.owner_subject,f.item,f.ordinal)
+        JOIN webos_accounting.book k ON k.snapshot=s.snapshot WHERE f.revision=b.origin),'[]');
+END $$;
+
+CREATE FUNCTION webos_accounting.budget_add_line(target uuid,line_id uuid,scope_id uuid,caption text,denomination text,
+    allocation bigint,book_id text,expense_id text,cash_id text,grant_id uuid,restriction_id text,eligible uuid[])
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; b webos_accounting.public_budget; existing webos_accounting.appropriation; acct jsonb; old_eligible uuid[];
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    b:=webos_accounting.budget_access(target,who,'prepare');
+    SELECT * INTO existing FROM webos_accounting.appropriation WHERE id=line_id;
+    IF FOUND THEN
+        SELECT ARRAY(SELECT e.contract FROM webos_accounting.budget_eligibility e WHERE e.line=line_id ORDER BY e.contract) INTO old_eligible;
+        IF (existing.budget,existing.scope,existing.title,existing.currency,existing.ceiling,existing.book,existing.expense_account,
+            existing.cash_account,existing.grant_contract,existing.restriction_account,old_eligible)
+            IS DISTINCT FROM (target,scope_id,caption,denomination,allocation,book_id,expense_id,cash_id,grant_id,restriction_id,
+                                ARRAY(SELECT id FROM unnest(eligible) id ORDER BY id)) THEN
+            RAISE EXCEPTION 'Appropriation reference differs' USING ERRCODE='WB409'; END IF;
+        RETURN jsonb_build_object('id',line_id);
+    END IF;
+    IF EXISTS(SELECT FROM webos_accounting.budget_adoption WHERE budget=target) THEN
+        RAISE EXCEPTION 'Adopted appropriations require a new council decision' USING ERRCODE='WB409'; END IF;
+    IF NOT EXISTS(SELECT FROM webos_business.scope s WHERE (s.business,s.id)=(b.business,scope_id))
+        OR caption IS NULL OR length(btrim(caption)) NOT BETWEEN 1 AND 120 OR denomination IS NULL
+        OR allocation IS NULL OR allocation NOT BETWEEN 1 AND 9007199254740991 OR eligible IS NULL THEN
+        RAISE EXCEPTION 'Choose the department, currency and appropriation' USING ERRCODE='WB422'; END IF;
+    IF denomination<>'CC' THEN
+        SELECT k INTO acct FROM jsonb_array_elements(webos_accounting.budget_accounts(target)) k
+            WHERE (k->>'id',k->>'currency')=(book_id,denomination);
+        IF NOT FOUND OR NOT EXISTS(SELECT FROM jsonb_array_elements(acct->'accounts') r
+                WHERE r->>'id'=expense_id AND r->>'type' IN ('expense','otherExpense','cogs'))
+            OR NOT EXISTS(SELECT FROM jsonb_array_elements(acct->'accounts') r WHERE (r->>'id',r->>'type')=(cash_id,'bank'))
+            OR grant_id IS NOT NULL AND NOT EXISTS(SELECT FROM jsonb_array_elements(acct->'accounts') r
+                WHERE r->>'id'=restriction_id AND r->>'type' IN ('otherCurrentLiability','longTermLiability','equity')) THEN
+            RAISE EXCEPTION 'Choose matching expense, bank and restricted funding accounts' USING ERRCODE='WB409'; END IF;
+    END IF;
+    IF grant_id IS NOT NULL THEN
+        IF NOT EXISTS(SELECT FROM webos_accounting.budget_contract c
+                WHERE (c.budget,c.id,c.scope,c.kind,c.currency)=(target,grant_id,scope_id,'grant',denomination) AND c.amount>=allocation)
+            OR cardinality(eligible)<1 OR (SELECT count(*) FROM webos_accounting.budget_contract c
+                WHERE (c.budget,c.scope,c.kind,c.currency)=(target,scope_id,'work',denomination) AND c.id=ANY(eligible))<>cardinality(eligible) THEN
+            RAISE EXCEPTION 'Restricted funding requires its grant award and eligible contracts' USING ERRCODE='WB409'; END IF;
+    ELSIF cardinality(eligible)>0 THEN
+        RAISE EXCEPTION 'Select restricted work for a grant appropriation' USING ERRCODE='WB409';
+    END IF;
+    INSERT INTO webos_accounting.appropriation
+        VALUES(line_id,target,scope_id,caption,denomination,allocation,book_id,expense_id,cash_id,grant_id,restriction_id);
+    INSERT INTO webos_accounting.budget_eligibility SELECT target,line_id,c FROM unnest(eligible) c;
+    RETURN jsonb_build_object('id',line_id);
+END $$;
+
+CREATE FUNCTION webos_accounting.budget_adopt(target uuid,nonce uuid,resolution_text text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; existing webos_accounting.budget_adoption;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    PERFORM webos_accounting.budget_access(target,who,'council');
+    SELECT * INTO existing FROM webos_accounting.budget_adoption WHERE budget=target;
+    IF FOUND THEN
+        IF (existing.request_id,existing.signer,existing.resolution) IS DISTINCT FROM (nonce,who,resolution_text) THEN
+            RAISE EXCEPTION 'This budget already has an adopted council decision' USING ERRCODE='WB409'; END IF;
+        RETURN jsonb_build_object('budget',target,'adoptedAt',existing.adopted_at);
+    END IF;
+    IF nonce IS NULL OR resolution_text IS NULL OR length(btrim(resolution_text)) NOT BETWEEN 1 AND 2000
+        OR NOT EXISTS(SELECT FROM webos_accounting.appropriation WHERE budget=target) THEN
+        RAISE EXCEPTION 'Record the council resolution for the completed appropriations' USING ERRCODE='WB409'; END IF;
+    INSERT INTO webos_accounting.budget_adoption(budget,request_id,signer,resolution)
+        VALUES(target,nonce,who,resolution_text) RETURNING * INTO existing;
+    RETURN jsonb_build_object('budget',target,'adoptedAt',existing.adopted_at);
+END $$;
+
+CREATE FUNCTION webos_accounting.budget_propose(target uuid,record_id uuid,line_id uuid,contract_id uuid,amount bigint,
+    due_day date,description text,payment_target text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; b webos_accounting.public_budget; l webos_accounting.appropriation; c webos_accounting.budget_contract;
+    existing webos_accounting.budget_commitment;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    b:=webos_accounting.budget_access(target,who,'department');
+    SELECT * INTO l FROM webos_accounting.appropriation WHERE (budget,id)=(target,line_id);
+    IF NOT FOUND OR NOT webos_business.allowed(b.business,l.scope,who,'work') THEN
+        RAISE EXCEPTION 'Department appointment required for this appropriation' USING ERRCODE='WB403'; END IF;
+    SELECT * INTO existing FROM webos_accounting.budget_commitment WHERE id=record_id;
+    IF FOUND THEN
+        IF (existing.budget,existing.line,existing.contract,existing.requested_by,existing.principal,existing.due,
+            existing.purpose,existing.payee) IS DISTINCT FROM (target,line_id,contract_id,who,amount,due_day,description,payment_target) THEN
+            RAISE EXCEPTION 'Commitment reference differs' USING ERRCODE='WB409'; END IF;
+        RETURN jsonb_build_object('id',record_id);
+    END IF;
+    SELECT * INTO c FROM webos_accounting.budget_contract k WHERE (k.budget,k.id,k.scope,k.currency,k.kind)=(target,contract_id,l.scope,l.currency,'work');
+    IF NOT FOUND OR l.grant_contract IS NOT NULL AND NOT EXISTS(SELECT FROM webos_accounting.budget_eligibility e
+        WHERE (e.line,e.contract)=(line_id,contract_id)) THEN
+        RAISE EXCEPTION 'The contract is outside this appropriation or grant restriction' USING ERRCODE='WB409'; END IF;
+    IF NOT EXISTS(SELECT FROM webos_accounting.budget_adoption WHERE budget=target) OR amount IS NULL OR amount NOT BETWEEN 1 AND c.amount
+        OR due_day IS NULL OR due_day NOT BETWEEN b.starts AND b.ends OR description IS NULL OR length(btrim(description)) NOT BETWEEN 1 AND 500
+        OR (l.currency='CC') IS DISTINCT FROM (payment_target IS NOT NULL)
+        OR payment_target IS NOT NULL AND (payment_target='party:'||b.business::text OR webos_business.wallet_name(payment_target) IS NULL) THEN
+        RAISE EXCEPTION 'Use an adopted appropriation, a fiscal due date and a valid payment recipient' USING ERRCODE='WB409'; END IF;
+    INSERT INTO webos_accounting.budget_commitment(id,budget,line,contract,requested_by,principal,due,purpose,payee)
+        VALUES(record_id,target,line_id,contract_id,who,amount,due_day,description,payment_target);
+    RETURN jsonb_build_object('id',record_id);
+END $$;
+
+CREATE FUNCTION webos_accounting.budget_line_totals(line_id uuid)
+RETURNS TABLE(committed bigint,pending bigint,pending_fees bigint,actual bigint,fees_paid bigint,grant_received bigint)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH outstanding AS (
+        SELECT c.principal,a.fee,coalesce(p.paid,0) AS paid,coalesce(p.fees,0) AS fees
+        FROM webos_accounting.budget_commitment c JOIN webos_accounting.budget_authorization a ON a.commitment=c.id
+        LEFT JOIN LATERAL (SELECT sum(p.principal) AS paid,sum(p.fee) AS fees
+            FROM webos_accounting.budget_posting p WHERE p.commitment=c.id) p ON true
+        WHERE c.line=line_id
+    )
+    SELECT coalesce(sum(principal+fee),0)::bigint,coalesce(sum(principal-paid),0)::bigint,coalesce(sum(fee-fees),0)::bigint,
+        coalesce(sum(paid),0)::bigint,coalesce(sum(fees),0)::bigint,
+        coalesce((SELECT sum(p.principal) FROM webos_accounting.budget_posting p WHERE p.line=line_id AND p.commitment IS NULL),0)::bigint
+    FROM outstanding
+$$;
+
+CREATE FUNCTION webos_accounting.budget_authorize(target uuid,commitment_id uuid,nonce uuid,accepted_fee bigint) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; c webos_accounting.budget_commitment; l webos_accounting.appropriation;
+    t record; prior webos_accounting.budget_authorization; price bigint; contract_limit bigint; contract_reserved numeric;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    PERFORM webos_accounting.budget_access(target,who,'treasurer');
+    SELECT * INTO c FROM webos_accounting.budget_commitment WHERE (budget,id)=(target,commitment_id);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose a proposed commitment' USING ERRCODE='WB404'; END IF;
+    SELECT * INTO prior FROM webos_accounting.budget_authorization WHERE commitment=commitment_id;
+    IF FOUND THEN
+        IF (prior.request_id,prior.signer,prior.fee) IS DISTINCT FROM (nonce,who,accepted_fee) THEN
+            RAISE EXCEPTION 'This commitment is already authorized' USING ERRCODE='WB409'; END IF;
+        RETURN jsonb_build_object('id',commitment_id,'fee',prior.fee::text);
+    END IF;
+    SELECT * INTO STRICT l FROM webos_accounting.appropriation WHERE id=c.line;
+    SELECT * INTO STRICT t FROM webos_accounting.budget_line_totals(l.id);
+    price:=CASE WHEN l.currency='CC' THEN webos_ledger.transfer_price() ELSE 0 END;
+    IF nonce IS NULL OR price IS DISTINCT FROM accepted_fee THEN
+        RAISE EXCEPTION 'The outgoing transfer fee changed. Review it before authorizing' USING ERRCODE='WB409'; END IF;
+    SELECT amount INTO STRICT contract_limit FROM webos_accounting.budget_contract WHERE id=c.contract;
+    SELECT coalesce(sum(x.principal),0) INTO contract_reserved FROM webos_accounting.budget_commitment x
+        JOIN webos_accounting.budget_authorization a ON a.commitment=x.id WHERE x.contract=c.contract;
+    IF c.principal+price>l.ceiling-t.committed OR c.principal>contract_limit-contract_reserved
+        OR l.grant_contract IS NOT NULL AND c.principal+price>t.grant_received-t.committed THEN
+        RAISE EXCEPTION 'This commitment exceeds the appropriation, contract or received restricted funds' USING ERRCODE='WB409'; END IF;
+    INSERT INTO webos_accounting.budget_authorization(commitment,request_id,signer,fee) VALUES(commitment_id,nonce,who,price);
+    RETURN jsonb_build_object('id',commitment_id,'fee',price::text);
+END $$;
+
+CREATE FUNCTION webos_accounting.budget_posting_source(b webos_accounting.public_budget,l webos_accounting.appropriation,
+    is_grant boolean,source_id text,purpose_text text)
+RETURNS TABLE(facts_date date,amount bigint,accepted bigint,operation bigint)
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE current_book record; txn jsonb; ledger record; debit_account text; credit_account text;
+    debit_total bigint; credit_total bigint; lines bigint;
+BEGIN
+    IF l.currency='CC' THEN
+        SELECT o.seq,o.amount,o.finished_at INTO ledger FROM webos_ledger.operations o
+        JOIN webos_business.transfer_signature s ON s.operation=o.seq
+        WHERE o.reference=source_id AND (o.kind,o.status,s.purpose)=('transfer','posted',purpose_text)
+            AND EXISTS(SELECT FROM webos_ledger.movements m WHERE m.operation=o.seq
+                AND (CASE WHEN is_grant THEN m.destination ELSE m.source END)='regular:party:'||b.business);
+        IF NOT FOUND THEN RAISE EXCEPTION 'Choose the posted town wallet transfer for this purpose' USING ERRCODE='WB409'; END IF;
+        RETURN QUERY SELECT (to_timestamp(ledger.finished_at) AT TIME ZONE 'UTC')::date,ledger.amount,NULL::bigint,ledger.seq;
+        RETURN;
+    END IF;
+    SELECT f.ordinal,book.book INTO current_book FROM webos_files.current_app_project f
+    JOIN webos_accounting.snapshot s ON (s.owner_subject,s.item,s.ordinal)=(f.subject,f.id,f.ordinal)
+    JOIN webos_accounting.book book ON (book.snapshot,book.local_id)=(s.snapshot,l.book)
+    WHERE (f.subject,f.id,f.codec)=(b.owner_subject,b.item,'accounting/1-json-1')
+        AND coalesce(book.backup_header#>>'{settings,currency}','USD')=l.currency;
+    IF NOT FOUND THEN RAISE EXCEPTION 'The adopted Accounting book is unavailable' USING ERRCODE='WB404'; END IF;
+    SELECT r.fields INTO txn FROM webos_accounting.record r
+        WHERE (r.book,r.collection,r.id)=(current_book.book,'txns',source_id)
+          AND r.fields->>'type'='journal' AND r.fields->>'memo'=purpose_text AND r.fields->>'deletedAt' IS NULL
+          AND NOT coalesce((r.fields->>'voided')::boolean,false);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose the saved Accounting journal with this budget purpose' USING ERRCODE='WB409'; END IF;
+    debit_account:=CASE WHEN is_grant THEN l.cash_account ELSE l.expense_account END;
+    credit_account:=CASE WHEN is_grant THEN l.restriction_account ELSE l.cash_account END;
+    SELECT count(*),sum(j.debit) FILTER(WHERE j.account=debit_account),sum(j.credit) FILTER(WHERE j.account=credit_account)
+        INTO lines,debit_total,credit_total FROM webos_accounting.journal_line j
+        WHERE (j.book,j.txn)=(current_book.book,source_id);
+    IF lines<>2 OR debit_total IS NULL OR debit_total<=0 OR debit_total IS DISTINCT FROM credit_total THEN
+        RAISE EXCEPTION 'Journal must match the adopted debit and credit accounts' USING ERRCODE='WB409'; END IF;
+    RETURN QUERY SELECT (txn->>'date')::date,debit_total,webos_exchange.reference(b.owner_subject,b.item,current_book.ordinal),NULL::bigint;
+END $$;
+
+CREATE FUNCTION webos_accounting.budget_post(target uuid,record_id uuid,line_id uuid,commitment_id uuid,source_id text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; b webos_accounting.public_budget; l webos_accounting.appropriation; prior webos_accounting.budget_posting;
+    is_grant boolean:=commitment_id IS NULL; c webos_accounting.budget_commitment; a webos_accounting.budget_authorization;
+    ledger webos_ledger.operations; source record; paid bigint:=0; fee_amount bigint:=0; award bigint;
+    purpose_text text:=CASE WHEN is_grant THEN 'Town grant '||line_id ELSE 'Town budget '||commitment_id END;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    b:=webos_accounting.budget_access(target,who,'treasurer');
+    SELECT * INTO prior FROM webos_accounting.budget_posting WHERE id=record_id;
+    IF FOUND THEN
+        IF (prior.line,prior.commitment,prior.source_reference,prior.verified_by) IS DISTINCT FROM (line_id,commitment_id,source_id,who)
+            OR NOT EXISTS(SELECT FROM webos_accounting.appropriation z WHERE (z.budget,z.id)=(target,line_id)) THEN
+            RAISE EXCEPTION 'Budget posting reference differs' USING ERRCODE='WB409'; END IF;
+        RETURN jsonb_build_object('id',record_id,'principal',prior.principal::text,'fee',prior.fee::text);
+    END IF;
+    SELECT * INTO l FROM webos_accounting.appropriation WHERE (budget,id)=(target,line_id);
+    IF NOT FOUND OR source_id IS NULL OR length(btrim(source_id)) NOT BETWEEN 1 AND 128
+        OR NOT EXISTS(SELECT FROM webos_accounting.budget_adoption WHERE budget=target) THEN
+        RAISE EXCEPTION 'Choose an adopted budget line and its source receipt' USING ERRCODE='WB409'; END IF;
+    IF is_grant THEN
+        SELECT amount INTO award FROM webos_accounting.budget_contract k WHERE (k.budget,k.id)=(target,l.grant_contract);
+        IF NOT FOUND THEN RAISE EXCEPTION 'Choose an appropriation with a restricted grant' USING ERRCODE='WB409'; END IF;
+        SELECT t.grant_received INTO paid FROM webos_accounting.budget_line_totals(l.id) t;
+    ELSE
+        SELECT * INTO c FROM webos_accounting.budget_commitment v WHERE (v.budget,v.line,v.id)=(target,line_id,commitment_id);
+        SELECT * INTO a FROM webos_accounting.budget_authorization v WHERE v.commitment=c.id;
+        IF NOT FOUND THEN RAISE EXCEPTION 'The town has not authorized this commitment' USING ERRCODE='WB409'; END IF;
+        SELECT coalesce(sum(p.principal),0)::bigint INTO paid FROM webos_accounting.budget_posting p WHERE p.commitment=commitment_id;
+    END IF;
+    SELECT * INTO STRICT source FROM webos_accounting.budget_posting_source(b,l,is_grant,source_id,purpose_text);
+    IF source.facts_date NOT BETWEEN b.starts AND b.ends OR source.amount>coalesce(award,c.principal)-paid THEN
+        RAISE EXCEPTION 'The amount or date is outside the restricted award or authorized commitment' USING ERRCODE='WB409'; END IF;
+    IF l.currency='CC' AND NOT is_grant THEN
+        SELECT * INTO STRICT ledger FROM webos_ledger.operations o WHERE o.seq=source.operation;
+        IF ledger.subject IS DISTINCT FROM 'party:'||b.business OR source.amount IS DISTINCT FROM c.principal
+            OR ledger.transfer_fee IS DISTINCT FROM a.fee OR paid<>0
+            OR ledger.created_at<floor(extract(epoch FROM a.authorized_at))
+            OR NOT EXISTS(SELECT FROM webos_ledger.movements m WHERE (m.operation,m.source,m.destination,m.amount)=
+                (ledger.seq,'regular:party:'||b.business,'regular:'||c.payee,c.principal))
+            OR a.fee>0 AND NOT EXISTS(SELECT FROM webos_ledger.movements m WHERE (m.operation,m.source,m.destination,m.amount)=
+                (ledger.seq,'regular:party:'||b.business,'treasury',a.fee)) THEN
+            RAISE EXCEPTION 'The Ledger receipt differs from the authorized recipient, principal or fee' USING ERRCODE='WB409'; END IF;
+        fee_amount:=a.fee;
+    END IF;
+    INSERT INTO webos_accounting.budget_posting(id,line,commitment,principal,fee,posted_on,verified_by,source_reference,
+        accounting_item,accounting_book,journal,accepted,operation)
+        VALUES(record_id,line_id,commitment_id,source.amount,fee_amount,source.facts_date,who,source_id,
+            CASE WHEN l.currency<>'CC' THEN b.item END,l.book,CASE WHEN l.currency<>'CC' THEN source_id END,source.accepted,source.operation);
+    RETURN jsonb_build_object('id',record_id,'principal',source.amount::text,'fee',fee_amount::text);
+END $$;
+
+CREATE FUNCTION webos_accounting.budget_posting_choices(target uuid,line_id uuid,commitment_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); b webos_accounting.public_budget:=webos_accounting.budget_access(target,who,'treasurer');
+    l webos_accounting.appropriation; sources jsonb; purpose_text text;
+BEGIN
+    SELECT * INTO l FROM webos_accounting.appropriation WHERE (budget,id)=(target,line_id);
+    IF NOT FOUND OR (commitment_id IS NULL AND l.grant_contract IS NULL) OR (commitment_id IS NOT NULL AND NOT EXISTS(
+        SELECT FROM webos_accounting.budget_commitment c JOIN webos_accounting.budget_authorization a ON c.id=a.commitment
+        WHERE (c.budget,c.line,c.id)=(target,line_id,commitment_id))) THEN
+        RAISE EXCEPTION 'Choose a restricted grant or authorized commitment' USING ERRCODE='WB404'; END IF;
+    purpose_text:=CASE WHEN commitment_id IS NULL THEN 'Town grant '||line_id ELSE 'Town budget '||commitment_id END;
+    IF l.currency='CC' THEN
+        SELECT jsonb_agg(jsonb_build_object('id',o.reference,'title',o.reference,'amount',o.amount::text) ORDER BY o.seq DESC) INTO sources
+        FROM (SELECT o.seq,o.reference,o.amount FROM webos_ledger.operations o
+            JOIN webos_business.transfer_signature s ON s.operation=o.seq WHERE o.kind='transfer' AND o.status='posted'
+            AND s.purpose=purpose_text AND EXISTS(SELECT FROM webos_ledger.movements m WHERE m.operation=o.seq
+                AND (CASE WHEN commitment_id IS NULL THEN m.destination ELSE m.source END)='regular:party:'||b.business)
+            AND NOT EXISTS(SELECT FROM webos_accounting.budget_posting p WHERE p.operation=o.seq) ORDER BY o.seq DESC LIMIT 30) o;
+    ELSE
+        SELECT jsonb_agg(jsonb_build_object('id',r.id,'title',concat_ws(' · ',nullif(r.fields->>'num',''),r.fields->>'date',r.id)) ORDER BY r.position DESC)
+        INTO sources FROM (SELECT r.id,r.fields,r.position FROM webos_files.current_app_project f
+            JOIN webos_accounting.snapshot s ON (s.owner_subject,s.item,s.ordinal)=(f.subject,f.id,f.ordinal)
+            JOIN webos_accounting.book k ON (k.snapshot,k.local_id)=(s.snapshot,l.book)
+            JOIN webos_accounting.record r ON (r.book,r.collection)=(k.book,'txns')
+            WHERE (f.subject,f.id,f.codec)=(b.owner_subject,b.item,'accounting/1-json-1')
+                AND r.fields->>'type'='journal' AND r.fields->>'memo'=purpose_text AND r.fields->>'deletedAt' IS NULL
+                AND NOT coalesce((r.fields->>'voided')::boolean,false)
+                AND NOT EXISTS(SELECT FROM webos_accounting.budget_posting p WHERE (p.accounting_item,p.accounting_book,p.journal)=(b.item,l.book,r.id))
+            ORDER BY r.position DESC LIMIT 30) r;
+    END IF;
+    RETURN coalesce(sources,'[]');
+END $$;
+
+CREATE FUNCTION webos_accounting.budget_open(target uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); b webos_accounting.public_budget:=webos_accounting.budget_access(target,who);
+    roles text[]:=webos_accounting.budget_roles(b.business,who); wide boolean;
+    adoption jsonb; forecast jsonb; available bigint;
+BEGIN
+    wide:=roles && ARRAY['prepare','council','treasurer'];
+    SELECT jsonb_build_object('by',u.username,'at',a.adopted_at,'resolution',a.resolution) INTO adoption
+    FROM webos_accounting.budget_adoption a JOIN webos_identity.account u ON u.subject=a.signer WHERE a.budget=target;
+    IF wide THEN
+        SELECT coalesce((SELECT w.balance-w.held FROM webos_ledger.wallets w WHERE w.id='regular:party:'||b.business),0) INTO available;
+        SELECT jsonb_build_object('available',available::text,'principal',coalesce(sum(t.pending),0)::text,
+            'fees',coalesce(sum(t.pending_fees),0)::text,'afterPayments',(available-coalesce(sum(t.pending+t.pending_fees),0))::text)
+        INTO forecast FROM webos_accounting.appropriation l CROSS JOIN LATERAL webos_accounting.budget_line_totals(l.id) t
+        WHERE (l.budget,l.currency)=(target,'CC');
+    END IF;
+    RETURN jsonb_build_object('id',b.id,'business',b.business,'roles',roles,'title',b.title,'starts',b.starts,'ends',b.ends,
+        'adoption',adoption,'forecast',forecast,'transferFee',webos_ledger.transfer_price()::text,
+        'council',CASE WHEN 'treasurer'=ANY(roles) THEN coalesce((SELECT jsonb_agg(jsonb_build_object('id',u.subject,'name',u.username) ORDER BY u.username)
+            FROM webos_business.appointment a JOIN webos_identity.account u ON u.subject=a.person
+            WHERE (a.business,a.scope,a.duty)=(b.business,b.business,'review') AND a.until_at IS NULL
+                AND a.person<>who AND NOT u.disabled),'[]') ELSE '[]'::jsonb END,
+        'departments',coalesce((SELECT jsonb_agg(jsonb_build_object('id',s.id,'name',s.name) ORDER BY s.name)
+            FROM webos_business.scope s WHERE s.business=b.business AND (wide OR webos_business.allowed(b.business,s.id,who,'work'))),'[]'),
+        'contracts',coalesce((SELECT jsonb_agg(jsonb_build_object('id',k.id,'scope',k.scope,'title',k.title,'kind',k.kind,
+            'currency',k.currency,'amount',k.amount::text,'reference',f.item::text||'.'||f.ordinal) ORDER BY k.kind,k.title)
+            FROM webos_accounting.budget_contract k JOIN webos_exchange.file_revision f ON f.revision=k.source
+            WHERE k.budget=target AND (wide OR webos_business.allowed(b.business,k.scope,who,'work'))),'[]'),
+        'lines',coalesce((SELECT jsonb_agg(jsonb_build_object('id',l.id,'title',l.title,'scope',l.scope,'department',s.name,
+            'currency',l.currency,'ceiling',l.ceiling::text,'grant',l.grant_contract,'grantReceived',t.grant_received::text,
+            'committed',t.pending::text,'committedFees',t.pending_fees::text,'actual',t.actual::text,'paidFees',t.fees_paid::text,
+            'remaining',(l.ceiling-t.committed)::text,'restrictedRemaining',CASE WHEN l.grant_contract IS NOT NULL
+                THEN (t.grant_received-t.committed)::text END,
+            'grantReferences',coalesce((SELECT jsonb_agg(g.source_reference) FROM webos_accounting.budget_posting g
+                WHERE g.line=l.id AND g.commitment IS NULL),'[]'),
+            'eligible',coalesce((SELECT jsonb_agg(e.contract) FROM webos_accounting.budget_eligibility e WHERE e.line=l.id),'[]'))
+            ORDER BY s.name,l.title) FROM webos_accounting.appropriation l
+            JOIN webos_business.scope s ON (s.business,s.id)=(b.business,l.scope)
+            CROSS JOIN LATERAL webos_accounting.budget_line_totals(l.id) t
+            WHERE l.budget=target AND (wide OR webos_business.allowed(b.business,l.scope,who,'work'))),'[]'),
+        'commitments',coalesce((SELECT jsonb_agg(jsonb_build_object('id',c.id,'line',c.line,'title',c.purpose,'contract',k.title,
+            'due',c.due,'currency',l.currency,'principal',c.principal::text,'payee',c.payee,'payeeName',webos_business.wallet_name(c.payee),
+            'requestedBy',staff.username,'authorizedBy',treasurer.username,'authorized',a.commitment IS NOT NULL,'paid',coalesce(t.paid,0)::text,
+            'fee',coalesce(a.fee,CASE WHEN l.currency='CC' THEN webos_ledger.transfer_price() ELSE 0 END)::text,
+            'purpose','Town budget '||c.id,'references',t.settlement_refs) ORDER BY c.due,c.requested_at)
+            FROM webos_accounting.budget_commitment c JOIN webos_accounting.appropriation l ON l.id=c.line
+            JOIN webos_accounting.budget_contract k ON k.id=c.contract JOIN webos_identity.account staff ON staff.subject=c.requested_by
+            LEFT JOIN webos_accounting.budget_authorization a ON a.commitment=c.id
+            LEFT JOIN webos_identity.account treasurer ON treasurer.subject=a.signer
+            LEFT JOIN LATERAL (SELECT sum(p.principal) AS paid,jsonb_agg(p.source_reference ORDER BY p.posted_on,p.id) AS settlement_refs
+                FROM webos_accounting.budget_posting p WHERE p.commitment=c.id) t ON true
+            WHERE c.budget=target AND (wide OR webos_business.allowed(b.business,l.scope,who,'work'))),'[]'));
+END $$;
+
+CREATE FUNCTION webos_accounting.budget_report_text(doc jsonb) RETURNS bytea
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH rows AS (
+        SELECT 0 AS group_no,0::bigint AS pos,ARRAY['Budget',doc->>'title',doc->>'starts',doc->>'ends',doc#>>'{adoption,by}',
+            doc#>>'{adoption,resolution}'] AS cells
+        UNION ALL SELECT 0,1,ARRAY['Units','','','','Amounts','Whole CC or hundredths of the stated accounting currency']
+        UNION ALL SELECT 1,n,ARRAY['Appropriation',l->>'department',l->>'title',l->>'currency','Allocated',l->>'ceiling']
+          FROM jsonb_array_elements(doc->'lines') WITH ORDINALITY x(l,n)
+        UNION ALL SELECT 2,n,ARRAY['Appropriation',l->>'department',l->>'title',l->>'currency','Pending principal',l->>'committed']
+          FROM jsonb_array_elements(doc->'lines') WITH ORDINALITY x(l,n)
+        UNION ALL SELECT 3,n,ARRAY['Appropriation',l->>'department',l->>'title',l->>'currency','Pending fees',l->>'committedFees']
+          FROM jsonb_array_elements(doc->'lines') WITH ORDINALITY x(l,n)
+        UNION ALL SELECT 4,n,ARRAY['Appropriation',l->>'department',l->>'title',l->>'currency','Actual spent',l->>'actual']
+          FROM jsonb_array_elements(doc->'lines') WITH ORDINALITY x(l,n)
+        UNION ALL SELECT 5,n,ARRAY['Appropriation',l->>'department',l->>'title',l->>'currency','Fees paid',l->>'paidFees']
+          FROM jsonb_array_elements(doc->'lines') WITH ORDINALITY x(l,n)
+        UNION ALL SELECT 6,n,ARRAY['Appropriation',l->>'department',l->>'title',l->>'currency','Remaining authority',l->>'remaining']
+          FROM jsonb_array_elements(doc->'lines') WITH ORDINALITY x(l,n)
+        UNION ALL SELECT 7,n,ARRAY['Restricted funding',l->>'department',l->>'title',l->>'currency','Grant received',l->>'grantReceived']
+          FROM jsonb_array_elements(doc->'lines') WITH ORDINALITY x(l,n) WHERE l->>'grant' IS NOT NULL
+        UNION ALL SELECT 8,n,ARRAY['Restricted funding',l->>'department',l->>'title',l->>'currency','Available after commitments',l->>'restrictedRemaining']
+          FROM jsonb_array_elements(doc->'lines') WITH ORDINALITY x(l,n) WHERE l->>'grant' IS NOT NULL
+        UNION ALL SELECT 9,n,ARRAY['Commitment',c->>'id',c->>'title',c->>'currency',c->>'due',c->>'authorizedBy']
+          FROM jsonb_array_elements(doc->'commitments') WITH ORDINALITY x(c,n)
+        UNION ALL SELECT 10,1,ARRAY['Regular CC forecast','Available','', 'CC','Whole CC',doc#>>'{forecast,available}']
+        UNION ALL SELECT 10,2,ARRAY['Regular CC forecast','Planned principal','', 'CC','Whole CC',doc#>>'{forecast,principal}']
+        UNION ALL SELECT 10,3,ARRAY['Regular CC forecast','Planned transfer fees','', 'CC','Whole CC',doc#>>'{forecast,fees}']
+        UNION ALL SELECT 10,4,ARRAY['Regular CC forecast','After planned payments','', 'CC','Whole CC',doc#>>'{forecast,afterPayments}']
+    )
+    SELECT convert_to('Record,Department or reference,Title or start,Currency or end,Field,Value'||E'\r\n'||
+        string_agg(encoded.line,E'\r\n' ORDER BY group_no,pos)||E'\r\n','UTF8')
+    FROM rows CROSS JOIN LATERAL (SELECT string_agg('"'||replace(CASE WHEN value ~ '^[[:space:]]*[=+@-]' AND value !~ '^-?[0-9]+$' THEN ''''||value
+        ELSE coalesce(value,'') END,'"','""')||'"',',' ORDER BY n) AS line FROM unnest(cells) WITH ORDINALITY x(value,n)) encoded
+$$;
+
+CREATE FUNCTION webos_accounting.budget_report(target uuid,nonce uuid,recipient_id text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; b webos_accounting.public_budget; prior webos_accounting.budget_delivery; envelope uuid;
+    data bytea; digest_text text; report_key text:='budget/'||nonce;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    b:=webos_accounting.budget_access(target,who,'treasurer');
+    SELECT * INTO prior FROM webos_accounting.budget_delivery WHERE request_id=nonce;
+    IF FOUND THEN
+        IF prior.budget IS DISTINCT FROM target OR NOT EXISTS(SELECT FROM webos_exchange.offer o
+            WHERE (o.id,o.sender,o.recipient)=(prior.offer,who,recipient_id)) THEN
+            RAISE EXCEPTION 'Budget report reference differs' USING ERRCODE='WB409'; END IF;
+        RETURN webos_exchange.receipt(prior.offer);
+    END IF;
+    IF nonce IS NULL OR recipient_id IS NULL OR recipient_id=who OR NOT webos_business.allowed(b.business,b.business,recipient_id,'review')
+        OR NOT EXISTS(SELECT FROM webos_identity.account u WHERE u.subject=recipient_id AND NOT u.disabled)
+        OR NOT EXISTS(SELECT FROM webos_accounting.budget_adoption WHERE budget=target) THEN
+        RAISE EXCEPTION 'Address the adopted budget report to a council reviewer' USING ERRCODE='WB403'; END IF;
+    data:=webos_accounting.budget_report_text(webos_accounting.budget_open(target));
+    digest_text:=encode(sha256(data),'hex');
+    INSERT INTO webos_files.content(bytes) VALUES(data) ON CONFLICT DO NOTHING;
+    INSERT INTO webos_exchange.original VALUES(b.origin,report_key,digest_text);
+    INSERT INTO webos_exchange.offer(channel,sender,recipient,request_id,origin,label)
+        VALUES('records',who,recipient_id,nonce,b.origin,btrim(left('Town budget · '||b.title,160))) RETURNING id INTO envelope;
+    INSERT INTO webos_exchange.payload(offer,pos,filename,source,original_key)
+        VALUES(envelope,1,'Town budget report '||left(nonce::text,8)||'.csv',b.origin,report_key);
+    INSERT INTO webos_accounting.budget_delivery VALUES(nonce,target,envelope);
+    RETURN webos_exchange.receipt(envelope);
+END $$;
+
+REVOKE ALL ON FUNCTION webos_accounting.budget_roles(uuid,text),webos_accounting.budget_access(uuid,text,text),
+    webos_accounting.budget_line_totals(uuid),webos_accounting.budget_posting_source(webos_accounting.public_budget,
+    webos_accounting.appropriation,boolean,text,text),webos_accounting.budget_report_text(jsonb),
+    webos_accounting.budget_list(),webos_accounting.budget_start(uuid,uuid,uuid,text,text,date,date),
+    webos_accounting.budget_contract_options(uuid,uuid,text),webos_accounting.budget_add_contract(uuid,uuid,uuid,uuid,text,text,text),
+    webos_accounting.budget_accounts(uuid),webos_accounting.budget_add_line(uuid,uuid,uuid,text,text,bigint,text,text,text,uuid,text,uuid[]),
+    webos_accounting.budget_adopt(uuid,uuid,text),webos_accounting.budget_propose(uuid,uuid,uuid,uuid,bigint,date,text,text),
+    webos_accounting.budget_authorize(uuid,uuid,uuid,bigint),webos_accounting.budget_post(uuid,uuid,uuid,uuid,text),
+    webos_accounting.budget_open(uuid),webos_accounting.budget_report(uuid,uuid,text),
+    webos_accounting.budget_posting_choices(uuid,uuid,uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_accounting.budget_list(),webos_accounting.budget_start(uuid,uuid,uuid,text,text,date,date),
+    webos_accounting.budget_contract_options(uuid,uuid,text),webos_accounting.budget_add_contract(uuid,uuid,uuid,uuid,text,text,text),
+    webos_accounting.budget_accounts(uuid),webos_accounting.budget_add_line(uuid,uuid,uuid,text,text,bigint,text,text,text,uuid,text,uuid[]),
+    webos_accounting.budget_adopt(uuid,uuid,text),webos_accounting.budget_propose(uuid,uuid,uuid,uuid,bigint,date,text,text),
+    webos_accounting.budget_authorize(uuid,uuid,uuid,bigint),webos_accounting.budget_post(uuid,uuid,uuid,uuid,text),
+    webos_accounting.budget_open(uuid),webos_accounting.budget_report(uuid,uuid,text),
+    webos_accounting.budget_posting_choices(uuid,uuid,uuid) TO :"files_role";
+COMMIT;
