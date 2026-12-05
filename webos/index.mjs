@@ -36,6 +36,8 @@ export function mount(host) {
       installSharedServices(studio,context,controller.signal,manifest.id);
       const {installInKindSettlements} = await import('./in-kind-settlements.mjs');
       installInKindSettlements(studio,context,controller.signal,manifest.id);
+      const {installPurchasingAgents} = await import('./purchasing-agents.mjs');
+      installPurchasingAgents(studio,context,controller.signal,manifest.id);
     }).catch(error => {
       if (!controller.signal.aborted && ![403,404].includes(error.status))
         console.warn('Procurement tenders unavailable.',error.message);
