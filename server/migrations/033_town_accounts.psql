@@ -197,7 +197,7 @@ CREATE FUNCTION webos_accounting.budget_accounts_send(target uuid,wanted uuid,no
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
 DECLARE who text:=webos_files.actor_for('replace'); b webos_accounting.public_budget; s webos_accounting.town_accounts_statement;
     prior webos_accounting.town_accounts_delivery; part integer:=1; position integer:=1;
-    file_doc jsonb; data bytea; document_digest text; key text; envelope uuid; ref bigint;
+    file_doc jsonb; data bytea; document_digest text; key text; native_key text; envelope uuid; ref bigint;
 BEGIN
     PERFORM pg_advisory_xact_lock(4831,0);
     b:=webos_accounting.budget_access(target,who,'treasurer');
@@ -217,6 +217,7 @@ BEGIN
             jsonb_build_object('id',wanted,'issuedAt',s.issued_at),'signedBy',s.signer))::text,'UTF8');
         document_digest:=encode(sha256(data),'hex');
         key:='town-account-statement/'||wanted;
+        native_key:=key||'/native';
         INSERT INTO webos_files.content(bytes) VALUES(data) ON CONFLICT DO NOTHING;
         INSERT INTO webos_exchange.original VALUES(b.origin,key,document_digest) ON CONFLICT DO NOTHING;
         INSERT INTO webos_accounting.town_accounts_delivery VALUES(nonce,wanted,who,recipient_id);
@@ -236,8 +237,9 @@ BEGIN
             END IF;
             position:=position+1;
             ref:=webos_exchange.reference(file_doc->>'subject',(file_doc->>'item')::uuid,(file_doc->>'ordinal')::bigint);
-            INSERT INTO webos_exchange.payload(offer,pos,filename,source)
-                VALUES(envelope,position,'Supporting '||(file_doc->>'item')||'.'||(file_doc->>'ordinal')||'.'||(file_doc->>'extension'),ref);
+            INSERT INTO webos_exchange.original VALUES(ref,native_key,file_doc->>'sha256') ON CONFLICT DO NOTHING;
+            INSERT INTO webos_exchange.payload(offer,pos,filename,source,original_key)
+                VALUES(envelope,position,'Supporting '||(file_doc->>'item')||'.'||(file_doc->>'ordinal')||'.'||(file_doc->>'extension'),ref,native_key);
         END LOOP;
     END IF;
     RETURN (SELECT jsonb_agg(webos_exchange.receipt(p.offer) ORDER BY p.position)
