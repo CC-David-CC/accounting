@@ -787,6 +787,10 @@
   color: var(--text-3);
 }
 
+.table-scroll.recon-table-scroll {
+  overflow-x: auto;
+}
+
 /* --------------------------------------------------------------- settings */
 
 .settings-section {

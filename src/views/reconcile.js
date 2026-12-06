@@ -131,8 +131,8 @@ function renderSession(main, account, draft) {
   allBox.checked = list.length > 0 && list.every((c) => selected.has(c.txn.id));
   allBox.addEventListener('change', () => { for (const c of list) if (allBox.checked) selected.add(c.txn.id); else selected.delete(c.txn.id); save(); rerender(); });
   table.append(el('thead', {}, el('tr', {},
-    el('th', { scope: 'col' }, 'Date'), el('th', { scope: 'col' }, 'Cleared date'), el('th', { scope: 'col' }, 'Type'), el('th', { scope: 'col' }, 'Ref no.'), el('th', { scope: 'col' }, 'Payee'), el('th', { scope: 'col' }, 'Memo'),
-    el('th.num', { scope: 'col' }, card ? 'Charge' : 'Payment'), el('th.num', { scope: 'col' }, card ? 'Payment' : 'Deposit'), el('th.check-cell', { scope: 'col' }, allBox))));
+    el('th.check-cell', { scope: 'col' }, allBox), el('th', { scope: 'col' }, 'Date'), el('th', { scope: 'col' }, 'Cleared date'), el('th', { scope: 'col' }, 'Type'), el('th', { scope: 'col' }, 'Ref no.'), el('th', { scope: 'col' }, 'Payee'), el('th', { scope: 'col' }, 'Memo'),
+    el('th.num', { scope: 'col' }, card ? 'Charge' : 'Payment'), el('th.num', { scope: 'col' }, card ? 'Payment' : 'Deposit'))));
   const tb = el('tbody');
   for (const c of list) {
     const on = selected.has(c.txn.id);
@@ -140,11 +140,11 @@ function renderSession(main, account, draft) {
     cb.addEventListener('change', () => { if (cb.checked) selected.add(c.txn.id); else selected.delete(c.txn.id); save(); rerender(); });
     const natural = c.amount * sign;
     const tr = el('tr.clickable', { class: on ? 'is-selected' : '' },
+      el('td.check-cell', {}, cb),
       el('td', {}, dateText(c.txn.date)), el('td', {}, c.cleared ? 'Bank feed' : ''), el('td', {}, el('button.row-link', { type: 'button', onclick: () => openTxn(c.txn.id) }, typeLabel(c.txn.type))), el('td', {}, c.txn.num || c.txn.ref || ''),
       el('td', {}, store.contactName(c.txn.contactId)), el('td', {}, el('span.truncate', { style: { maxWidth: '220px', display: 'inline-block' } }, c.txn.memo || '')),
       el('td.num', {}, card ? (natural > 0 ? amountNode(natural) : '') : (natural < 0 ? amountNode(-natural) : '')),
-      el('td.num', {}, card ? (natural < 0 ? amountNode(-natural) : '') : (natural > 0 ? amountNode(natural) : '')),
-      el('td.check-cell', {}, cb));
+      el('td.num', {}, card ? (natural < 0 ? amountNode(-natural) : '') : (natural > 0 ? amountNode(natural) : '')));
     tr.addEventListener('click', (e) => { if (!e.target.closest('button, input')) { cb.checked = !cb.checked; cb.dispatchEvent(new Event('change')); } });
     tb.append(tr);
   }
@@ -197,5 +197,5 @@ function renderSession(main, account, draft) {
     }),
     header,
     tabs([['all', 'All', items.length], ['out', 'Payments', items.filter((c) => c.amount * sign < 0).length], ['in', card ? 'Charges' : 'Deposits', items.filter((c) => c.amount * sign > 0).length]], st.tab, (k) => { st.tab = k; rerender(); }, { label: 'Filter transactions' }),
-    items.length ? el('div.table-wrap', {}, el('div.table-scroll', {}, table)) : emptyState({ iconName: 'ok', title: 'Nothing to reconcile', text: 'Every transaction up to the statement date is already reconciled.' })));
+    items.length ? el('div.table-wrap', {}, el('div.table-scroll.recon-table-scroll', {}, table)) : emptyState({ iconName: 'ok', title: 'Nothing to reconcile', text: 'Every transaction up to the statement date is already reconciled.' })));
 }
