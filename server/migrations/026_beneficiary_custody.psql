@@ -1,0 +1,638 @@
+BEGIN;
+
+CREATE TABLE webos_accounting.custody_account (
+    id uuid PRIMARY KEY,
+    business uuid NOT NULL REFERENCES webos_teams.business,
+    custodian text NOT NULL REFERENCES webos_identity.subject,
+    title text NOT NULL,
+    currency text NOT NULL CHECK(currency~'^[A-Z]{3}$' AND currency<>'XCC'),
+    item uuid NOT NULL,
+    original bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    book text NOT NULL,
+    bank text NOT NULL,
+    liability text NOT NULL,
+    UNIQUE(custodian,item,book,bank),
+    UNIQUE(custodian,item,book,liability),
+    CHECK(bank<>liability)
+);
+CREATE TABLE webos_accounting.custody_holding (
+    id uuid PRIMARY KEY,
+    pool uuid NOT NULL REFERENCES webos_accounting.custody_account,
+    beneficiary text NOT NULL REFERENCES webos_identity.subject,
+    kind text NOT NULL CHECK(kind IN ('lease-deposit','restricted-funds','client-funds')),
+    source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    agreement text NOT NULL,
+    title text NOT NULL,
+    original text NOT NULL REFERENCES webos_files.content,
+    filename text NOT NULL,
+    ceiling bigint NOT NULL CHECK(ceiling>0),
+    starts date NOT NULL,
+    ends date NOT NULL CHECK(ends>=starts),
+    refund_to text NOT NULL,
+    release_to text,
+    proof text NOT NULL,
+    accepted_at timestamptz,
+    request jsonb NOT NULL,
+    UNIQUE(pool,original),
+    CHECK((kind='lease-deposit')=(release_to IS NULL))
+);
+CREATE TABLE webos_accounting.custody_lease (
+    holding uuid PRIMARY KEY REFERENCES webos_accounting.custody_holding,
+    item uuid NOT NULL,
+    original bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    book text NOT NULL,
+    lease text NOT NULL,
+    route uuid NOT NULL REFERENCES webos_accounting.route,
+    UNIQUE(route,lease)
+);
+CREATE TABLE webos_accounting.custody_order (
+    id uuid PRIMARY KEY,
+    holding uuid NOT NULL REFERENCES webos_accounting.custody_holding,
+    kind text NOT NULL CHECK(kind IN ('release','refund')),
+    amount bigint NOT NULL CHECK(amount>0),
+    payee text NOT NULL,
+    reference text NOT NULL,
+    scope text NOT NULL,
+    proof text NOT NULL,
+    authorized_at timestamptz,
+    UNIQUE(holding,reference)
+);
+CREATE TABLE webos_accounting.custody_movement (
+    id uuid PRIMARY KEY,
+    pool uuid NOT NULL REFERENCES webos_accounting.custody_account,
+    holding uuid NOT NULL REFERENCES webos_accounting.custody_holding,
+    kind text NOT NULL CHECK(kind IN ('deposit','release','refund')),
+    amount bigint NOT NULL CHECK(amount>0),
+    day date NOT NULL,
+    reference text NOT NULL,
+    order_id uuid UNIQUE REFERENCES webos_accounting.custody_order,
+    property_event uuid UNIQUE REFERENCES webos_accounting.event,
+    evidence bigint REFERENCES webos_exchange.file_revision,
+    pdf text UNIQUE REFERENCES webos_files.content,
+    filename text,
+    journal jsonb,
+    accepted bigint REFERENCES webos_exchange.file_revision,
+    UNIQUE(pool,reference),
+    CHECK((kind='deposit')=(order_id IS NULL)),
+    CHECK((property_event IS NULL)=(evidence IS NOT NULL AND pdf IS NOT NULL AND journal IS NOT NULL))
+);
+
+CREATE FUNCTION webos_accounting.custody_actor(op text) RETURNS text
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for(op);
+BEGIN
+    IF NOT EXISTS(SELECT FROM unnest(ARRAY['accounting','contracts','property-management','records']) app
+        WHERE webos_files.app_available_to(app,who)) THEN
+        RAISE EXCEPTION 'Sign in for beneficiary custody' USING ERRCODE='42501'; END IF;
+    RETURN who;
+END $$;
+
+CREATE FUNCTION webos_accounting.custody_owns(p webos_accounting.custody_account,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT p.custodian=who AND webos_accounting.tender_buyer(p.business,who)
+$$;
+
+CREATE FUNCTION webos_accounting.custody_customer(team uuid,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT EXISTS(SELECT FROM webos_business.affiliation a JOIN webos_identity.account u ON u.subject=a.person AND NOT u.disabled
+        WHERE (a.business,a.person,a.relationship)=(team,who,'customer') AND a.until_at IS NULL)
+$$;
+
+CREATE FUNCTION webos_accounting.custody_pool(wanted uuid,who text) RETURNS webos_accounting.custody_account
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE p webos_accounting.custody_account;
+BEGIN
+    SELECT * INTO p FROM webos_accounting.custody_account WHERE id=wanted;
+    IF webos_accounting.custody_owns(p,who) IS DISTINCT FROM true THEN
+        RAISE EXCEPTION 'This custody account is unavailable to your account' USING ERRCODE='42501'; END IF;
+    RETURN p;
+END $$;
+
+CREATE FUNCTION webos_accounting.custody_access(wanted uuid,who text,duty text DEFAULT NULL) RETURNS webos_accounting.custody_holding
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE h webos_accounting.custody_holding; p webos_accounting.custody_account; current_duty text;
+BEGIN
+    SELECT * INTO h FROM webos_accounting.custody_holding WHERE id=wanted;
+    SELECT * INTO p FROM webos_accounting.custody_account WHERE id=h.pool;
+    current_duty:=CASE WHEN webos_accounting.custody_owns(p,who) THEN 'custodian'
+        WHEN h.beneficiary=who AND webos_accounting.custody_customer(p.business,who) THEN 'beneficiary' END;
+    IF current_duty IS NULL OR (duty IS NOT NULL AND current_duty<>duty) THEN
+        RAISE EXCEPTION 'This beneficiary holding is unavailable to your account' USING ERRCODE='42501'; END IF;
+    RETURN h;
+END $$;
+
+CREATE FUNCTION webos_accounting.custody_active(m webos_accounting.custody_movement) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT NOT EXISTS(SELECT FROM webos_accounting.event e JOIN webos_accounting.delivery d ON d.event=e.event
+        WHERE e.reverses=m.property_event)
+$$;
+
+CREATE FUNCTION webos_accounting.custody_held(wanted uuid) RETURNS bigint
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(sum(CASE m.kind WHEN 'deposit' THEN m.amount ELSE -m.amount END),0)::bigint
+    FROM webos_accounting.custody_movement m WHERE m.holding=wanted AND webos_accounting.custody_active(m)
+$$;
+
+CREATE FUNCTION webos_accounting.custody_available(wanted uuid,excluding uuid DEFAULT NULL) RETURNS bigint
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT webos_accounting.custody_held(wanted)-coalesce(sum(o.amount),0)::bigint
+    FROM webos_accounting.custody_order o LEFT JOIN webos_accounting.custody_movement m ON m.order_id=o.id
+    WHERE o.holding=wanted AND o.authorized_at IS NOT NULL AND o.id IS DISTINCT FROM excluding AND m.id IS NULL
+$$;
+
+CREATE FUNCTION webos_accounting.custody_chart(b webos_accounting.book,bank_id text,liability_id text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT bank_id<>liability_id AND count(*)=2
+    FROM webos_accounting.record r WHERE (r.book,r.collection)=(b.book,'accounts')
+        AND (r.id=bank_id AND r.fields->>'type'='bank'
+          OR r.id=liability_id AND r.fields->>'type' IN ('otherCurrentLiability','longTermLiability'))
+        AND coalesce((r.fields->>'active')::boolean,true)
+$$;
+
+CREATE FUNCTION webos_accounting.custody_totals(p webos_accounting.custody_account)
+RETURNS TABLE(bank bigint,liability bigint,held bigint)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH balances AS (
+      SELECT coalesce(sum(l.debit-l.credit) FILTER(WHERE l.account=p.bank),0)::bigint AS bank,
+        coalesce(sum(l.credit-l.debit) FILTER(WHERE l.account=p.liability),0)::bigint AS liability
+      FROM webos_accounting.tender_books(webos_accounting.tender_source(p.custodian,p.business,p.item,NULL,'accounting/1-json-1'),p.currency) b
+      JOIN webos_accounting.journal_line l ON l.book=b.book
+      JOIN webos_accounting.record r ON (r.book,r.collection,r.id)=(b.book,'txns',l.txn)
+      WHERE b.local_id=p.book AND r.fields->>'deletedAt' IS NULL AND NOT coalesce((r.fields->>'voided')::boolean,false)
+    )
+    SELECT balances.bank,balances.liability,(SELECT coalesce(sum(webos_accounting.custody_held(h.id)),0)::bigint
+        FROM webos_accounting.custody_holding h WHERE h.pool=p.id) FROM balances
+$$;
+
+CREATE FUNCTION webos_accounting.custody_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.custody_actor('read');
+BEGIN
+    RETURN jsonb_build_object('pools',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',p.id,'title',p.title)
+        ORDER BY p.title,p.id),'[]') FROM webos_accounting.custody_account p WHERE webos_accounting.custody_owns(p,who)),
+        'holdings',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',h.id,'title',h.title)
+            ORDER BY h.title,h.id),'[]') FROM webos_accounting.custody_holding h JOIN webos_accounting.custody_account p ON p.id=h.pool
+            WHERE h.beneficiary=who AND webos_accounting.custody_customer(p.business,who)),
+        'businesses',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.id,'name',b.name) ORDER BY b.name,b.id),'[]')
+            FROM webos_teams.business b WHERE webos_accounting.tender_buyer(b.id,who)));
+END $$;
+
+CREATE FUNCTION webos_accounting.custody_overview(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE p webos_accounting.custody_account; t record;
+BEGIN
+    p:=webos_accounting.custody_pool(wanted,webos_accounting.custody_actor('read'));
+    SELECT * INTO t FROM webos_accounting.custody_totals(p);
+    RETURN jsonb_build_object('id',p.id,'title',p.title,'currency',p.currency,
+        'bank',t.bank::text,'liability',t.liability::text,'held',t.held::text,
+        'difference',(t.bank-t.held)::text,'reconciles',t.bank=t.held AND t.liability=t.held,
+        'holdings',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',h.id,'title',h.title,'kind',h.kind,
+            'beneficiary',u.username,'held',webos_accounting.custody_held(h.id)::text) ORDER BY h.kind,h.title,h.id),'[]')
+            FROM webos_accounting.custody_holding h LEFT JOIN webos_identity.account u ON u.subject=h.beneficiary WHERE h.pool=wanted));
+END $$;
+
+CREATE FUNCTION webos_accounting.custody_details(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.custody_actor('read'); h webos_accounting.custody_holding; p webos_accounting.custody_account;
+BEGIN
+    h:=webos_accounting.custody_access(wanted,who);
+    SELECT * INTO p FROM webos_accounting.custody_account WHERE id=h.pool;
+    RETURN jsonb_build_object('id',h.id,'title',h.title,'kind',h.kind,'pool',p.id,'currency',p.currency,'custodian',who=p.custodian,
+        'beneficiary',(SELECT username FROM webos_identity.account WHERE subject=h.beneficiary),
+        'ceiling',h.ceiling::text,'accepted',h.accepted_at IS NOT NULL,'proof',h.proof,'original',h.original,
+        'refundTo',h.refund_to,'releaseTo',h.release_to,'held',webos_accounting.custody_held(wanted)::text,
+        'available',webos_accounting.custody_available(wanted)::text,
+        'leaseLinked',EXISTS(SELECT FROM webos_accounting.custody_lease l WHERE l.holding=wanted),
+        'orders',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',o.id,'kind',o.kind,'amount',o.amount::text,'payee',o.payee,
+            'reference',o.reference,'scope',o.scope,'proof',o.proof,'approved',o.authorized_at IS NOT NULL,
+            'paid',m.id IS NOT NULL) ORDER BY o.reference),'[]') FROM webos_accounting.custody_order o
+            LEFT JOIN webos_accounting.custody_movement m ON m.order_id=o.id WHERE o.holding=wanted),
+        'movements',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',m.id,'kind',m.kind,'amount',m.amount::text,'reference',m.reference,
+            'day',m.day,'original',m.pdf,'nativeProperty',m.property_event IS NOT NULL,'active',webos_accounting.custody_active(m),
+            'accountingRevision',rev.token) ORDER BY m.day,m.reference),'[]') FROM webos_accounting.custody_movement m
+            JOIN webos_exchange.revision_info rev ON rev.revision=m.accepted WHERE m.holding=wanted));
+END $$;
+
+CREATE FUNCTION webos_accounting.custody_books(team uuid,denomination text,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.custody_actor('read'); f webos_files.current_app_project;
+BEGIN
+    IF NOT webos_accounting.tender_buyer(team,who) THEN RAISE EXCEPTION 'Choose the business you manage' USING ERRCODE='42501'; END IF;
+    f:=webos_accounting.tender_source(who,team,project_id,expected,'accounting/1-json-1');
+    RETURN (SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.local_id,'name',coalesce(b.profile->>'name',b.local_id),
+        'accounts',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',r.id,'name',r.fields->>'name','type',r.fields->>'type')
+            ORDER BY r.fields->>'name',r.id),'[]') FROM webos_accounting.record r
+            WHERE (r.book,r.collection)=(b.book,'accounts') AND coalesce((r.fields->>'active')::boolean,true)))
+        ORDER BY b.position),'[]') FROM webos_accounting.tender_books(f,denomination) b);
+END $$;
+
+CREATE FUNCTION webos_accounting.custody_start(wanted uuid,team uuid,title_value text,denomination text,project_id uuid,
+    expected text,book_id text,bank_id text,liability_id text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.custody_actor('replace'); f webos_files.current_app_project;
+    p webos_accounting.custody_account; b webos_accounting.book;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF NOT webos_accounting.tender_buyer(team,who) THEN RAISE EXCEPTION 'Choose the business you manage' USING ERRCODE='42501'; END IF;
+    SELECT * INTO p FROM webos_accounting.custody_account WHERE id=wanted;
+    IF FOUND THEN
+        IF (p.custodian,p.business,p.title,p.currency,p.item,p.book,p.bank,p.liability,
+             (SELECT token FROM webos_exchange.revision_info WHERE revision=p.original))
+            IS DISTINCT FROM (who,team,title_value,denomination,project_id,book_id,bank_id,liability_id,expected) THEN
+            RAISE EXCEPTION 'Keep the original custody account mapping' USING ERRCODE='WF409'; END IF;
+    ELSE
+        f:=webos_accounting.tender_source(who,team,project_id,expected,'accounting/1-json-1');
+        SELECT * INTO b FROM webos_accounting.tender_books(f,denomination) x WHERE x.local_id=book_id;
+        IF NOT webos_accounting.custody_chart(b,bank_id,liability_id) THEN
+            RAISE EXCEPTION 'Choose an active custody bank account and a distinct liability account' USING ERRCODE='WF409'; END IF;
+        PERFORM webos_accounting.bind_app_book(team,f.id,expected);
+        INSERT INTO webos_accounting.custody_account VALUES(wanted,team,who,title_value,denomination,f.id,
+            webos_exchange.reference(f.subject,f.id,f.ordinal),book_id,bank_id,liability_id);
+    END IF;
+    RETURN webos_accounting.custody_overview(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.custody_contract_rows(f webos_files.current_app_project,denomination text)
+RETURNS TABLE(agreement text,document text,digest text,title text,filename text,ceiling bigint,starts date,ends date)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT c.id,d.id,d.digest,c.title,split_part(d.path,'/',4),(c.amount*100)::bigint,nullif(c.starts,'')::date,nullif(c.ends,'')::date
+    FROM webos_contracts.book b JOIN webos_contracts.contract c USING(book)
+    JOIN webos_contracts.attachment d ON (d.book,d.contract)=(c.book,c.id)
+    JOIN webos_files.content original ON original.digest=d.digest
+    WHERE (b.owner_subject,b.item,b.ordinal)=(f.subject,f.id,f.ordinal) AND (c.status,c.currency)=('active',denomination)
+      AND c.amount BETWEEN 0.01 AND 900719925474.09 AND mod(c.amount*100,1)=0
+      AND nullif(c.starts,'') IS NOT NULL AND nullif(c.ends,'') IS NOT NULL AND c.starts<=c.ends
+      AND c.attrs->>'deletedAt' IS NULL AND d.attrs->>'deletedAt' IS NULL AND d.path ~* '\.pdf$'
+      AND split_part(d.path,'/',4) ~ '^[^/\\[:cntrl:]]+$' AND octet_length(original.bytes) BETWEEN 6 AND 4194304
+      AND substring(original.bytes FOR 5)=convert_to('%PDF-','UTF8')
+$$;
+
+CREATE FUNCTION webos_accounting.custody_options(wanted uuid,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.custody_actor('read'); p webos_accounting.custody_account; f webos_files.current_app_project;
+BEGIN
+    p:=webos_accounting.custody_pool(wanted,who);
+    f:=webos_accounting.tender_source(who,p.business,project_id,expected,'contracts/1-json-1');
+    RETURN jsonb_build_object('agreements',(SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.title,x.filename),'[]')
+        FROM webos_accounting.custody_contract_rows(f,p.currency) x
+        WHERE NOT EXISTS(SELECT FROM webos_accounting.custody_holding h WHERE (h.pool,h.original)=(wanted,x.digest))),
+        'beneficiaries',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',u.subject,'name',u.username) ORDER BY u.username),'[]')
+        FROM webos_identity.account u WHERE u.subject<>who AND webos_accounting.custody_customer(p.business,u.subject)));
+END $$;
+
+CREATE FUNCTION webos_accounting.custody_offer(wanted uuid,pool_id uuid,project_id uuid,expected text,terms jsonb) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.custody_actor('replace'); p webos_accounting.custody_account;
+    f webos_files.current_app_project; h webos_accounting.custody_holding; chosen record; original bigint;
+    args jsonb:=jsonb_build_array(pool_id,project_id,expected,terms); beneficiary_id text:=terms->>'beneficiary';
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    p:=webos_accounting.custody_pool(pool_id,who);
+    SELECT * INTO h FROM webos_accounting.custody_holding WHERE id=wanted;
+    IF FOUND THEN
+        IF h.request IS DISTINCT FROM args THEN RAISE EXCEPTION 'Keep the original custody agreement' USING ERRCODE='WF409'; END IF;
+        RETURN webos_accounting.custody_details(wanted);
+    END IF;
+    IF beneficiary_id=who OR NOT webos_accounting.custody_customer(p.business,beneficiary_id) THEN
+        RAISE EXCEPTION 'Address the holding to its beneficiary' USING ERRCODE='42501'; END IF;
+    f:=webos_accounting.tender_source(who,p.business,project_id,expected,'contracts/1-json-1');
+    SELECT * INTO chosen FROM webos_accounting.custody_contract_rows(f,p.currency) x WHERE (x.agreement,x.document,x.digest)=
+        (terms->>'agreement',terms->>'document',terms->>'digest');
+    IF NOT FOUND OR EXISTS(SELECT FROM webos_accounting.custody_holding h WHERE (h.pool,h.original)=(pool_id,chosen.digest)) THEN
+        RAISE EXCEPTION 'Choose a new dated custody agreement in the account currency' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_teams.bind_app_project(p.business,f.id,expected,'contracts/1-json-1');
+    original:=webos_exchange.reference(f.subject,f.id,f.ordinal);
+    INSERT INTO webos_accounting.custody_holding(id,pool,beneficiary,kind,source,agreement,title,original,filename,ceiling,starts,ends,
+        refund_to,release_to,proof,request)
+        VALUES(wanted,pool_id,beneficiary_id,terms->>'kind',original,chosen.agreement,chosen.title,chosen.digest,chosen.filename,chosen.ceiling,
+        chosen.starts,chosen.ends,terms->>'refundTo',terms->>'releaseTo',
+        encode(sha256(convert_to(jsonb_build_array(wanted,original,args)::text,'UTF8')),'hex'),args);
+    RETURN webos_accounting.custody_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.custody_accept(wanted uuid,proof_value text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    PERFORM webos_accounting.custody_access(wanted,webos_accounting.custody_actor('replace'),'beneficiary');
+    UPDATE webos_accounting.custody_holding SET accepted_at=coalesce(accepted_at,clock_timestamp())
+        WHERE (id,proof)=(wanted,proof_value);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Review the original custody agreement first' USING ERRCODE='WF409'; END IF;
+    RETURN webos_accounting.custody_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.custody_pdf(wanted uuid,movement_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE h webos_accounting.custody_holding; v text; name_value text;
+BEGIN
+    h:=webos_accounting.custody_access(wanted,webos_accounting.custody_actor('read'));
+    IF movement_id IS NULL THEN v:=h.original; name_value:=h.filename;
+    ELSE SELECT m.pdf,m.filename INTO v,name_value FROM webos_accounting.custody_movement m WHERE (m.holding,m.id)=(wanted,movement_id); END IF;
+    IF v IS NULL THEN RAISE EXCEPTION 'Choose original evidence from this holding' USING ERRCODE='WF409'; END IF;
+    RETURN (SELECT jsonb_build_object('name',name_value,'sha256',c.digest,'data',encode(c.bytes,'base64'))
+        FROM webos_files.content c WHERE c.digest=v);
+END $$;
+
+CREATE FUNCTION webos_accounting.custody_order_request(wanted uuid,order_value uuid,kind_value text,amount_value bigint,
+    reference_value text,scope_value text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE h webos_accounting.custody_holding; prior webos_accounting.custody_order; payee_value text;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    h:=webos_accounting.custody_access(wanted,webos_accounting.custody_actor('replace'),'custodian');
+    payee_value:=CASE kind_value WHEN 'refund' THEN h.refund_to ELSE h.release_to END;
+    SELECT * INTO prior FROM webos_accounting.custody_order WHERE id=order_value;
+    IF FOUND THEN
+        IF (prior.holding,prior.kind,prior.amount,prior.reference,prior.scope) IS DISTINCT FROM
+           (wanted,kind_value,amount_value,reference_value,scope_value) THEN
+            RAISE EXCEPTION 'Keep the original requested amount, payee and purpose' USING ERRCODE='WF409'; END IF;
+        RETURN webos_accounting.custody_details(wanted);
+    END IF;
+    IF h.accepted_at IS NULL OR payee_value IS NULL OR amount_value>webos_accounting.custody_available(wanted)
+        OR EXISTS(SELECT FROM webos_accounting.custody_movement m WHERE (m.pool,m.reference)=(h.pool,reference_value))
+        OR EXISTS(SELECT FROM webos_accounting.custody_order o WHERE (o.holding,o.reference)=(wanted,reference_value)) THEN
+        RAISE EXCEPTION 'Choose a new instruction within this beneficiary’s available balance and signed terms' USING ERRCODE='WF409'; END IF;
+    INSERT INTO webos_accounting.custody_order(id,holding,kind,amount,payee,reference,scope,proof)
+        VALUES(order_value,wanted,kind_value,amount_value,payee_value,reference_value,scope_value,
+          encode(sha256(convert_to(jsonb_build_array(wanted,order_value,kind_value,amount_value,payee_value,reference_value,scope_value,h.proof)::text,
+                'UTF8')),'hex'));
+    RETURN webos_accounting.custody_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.custody_authorize(wanted uuid,order_value uuid,proof_value text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE o webos_accounting.custody_order;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    PERFORM webos_accounting.custody_access(wanted,webos_accounting.custody_actor('replace'),'beneficiary');
+    SELECT * INTO o FROM webos_accounting.custody_order WHERE (holding,id,proof)=(wanted,order_value,proof_value);
+    IF o.id IS NULL THEN RAISE EXCEPTION 'Review the exact beneficiary instruction first' USING ERRCODE='WF409'; END IF;
+    IF o.authorized_at IS NULL THEN
+        IF o.amount>webos_accounting.custody_available(wanted) THEN
+            RAISE EXCEPTION 'This beneficiary’s available funds have changed' USING ERRCODE='WF409'; END IF;
+        UPDATE webos_accounting.custody_order SET authorized_at=clock_timestamp() WHERE id=o.id;
+    END IF;
+    RETURN webos_accounting.custody_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.custody_lease_rows(f webos_files.current_app_project,h webos_accounting.custody_holding)
+RETURNS TABLE(book text,lease text,name text) LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH native AS (SELECT webos_property.read_native(f.subject,f.id,f.ordinal) doc),
+    books AS (
+        SELECT 'main'::text id,doc->'collections' collections,doc->'files' files FROM native
+        WHERE doc->>'format'='property-management-backup'
+        UNION ALL SELECT b->>'id',b#>'{backup,collections}',b#>'{backup,files}'
+        FROM native CROSS JOIN LATERAL jsonb_array_elements(doc->'books') b WHERE doc->>'format'='property-management-portfolio')
+    SELECT b.id,ls->>'id',coalesce(nullif(ls->>'number',''),ls->>'id')
+    FROM books b CROSS JOIN LATERAL jsonb_array_elements(b.collections->'leases') ls
+    WHERE ls->>'contractReference'='Custody agreement '||h.original AND (ls->>'deposit')::bigint=h.ceiling
+      AND ls->>'draft' IS DISTINCT FROM 'true' AND EXISTS(
+        SELECT FROM jsonb_array_elements(ls->'attachments') a WHERE a->>'path' IS NOT NULL
+           AND encode(sha256(decode(b.files->>(a->>'path'),'base64')),'hex')=h.original)
+$$;
+
+CREATE FUNCTION webos_accounting.custody_leases(wanted uuid,source_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.custody_actor('read'); h webos_accounting.custody_holding;
+    p webos_accounting.custody_account; f webos_files.current_app_project;
+BEGIN
+    h:=webos_accounting.custody_access(wanted,who,'custodian');
+    SELECT * INTO p FROM webos_accounting.custody_account WHERE id=h.pool;
+    IF h.kind<>'lease-deposit' OR h.accepted_at IS NULL THEN
+        RAISE EXCEPTION 'Choose a holding with an accepted lease deposit agreement' USING ERRCODE='WF409'; END IF;
+    f:=webos_accounting.tender_source(who,p.business,source_id,expected,'property-management/1-json-1');
+    RETURN (SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.name,x.lease),'[]')
+        FROM webos_accounting.custody_lease_rows(f,h) x);
+END $$;
+
+CREATE FUNCTION webos_accounting.custody_link_lease(wanted uuid,source_id uuid,expected text,book_id text,lease_id text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.custody_actor('replace'); h webos_accounting.custody_holding; p webos_accounting.custody_account;
+    f webos_files.current_app_project; l webos_accounting.custody_lease; route_value uuid;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    h:=webos_accounting.custody_access(wanted,who,'custodian');
+    SELECT * INTO p FROM webos_accounting.custody_account WHERE id=h.pool;
+    SELECT * INTO l FROM webos_accounting.custody_lease WHERE holding=wanted;
+    IF FOUND THEN
+        IF (l.item,l.book,l.lease,(SELECT token FROM webos_exchange.revision_info WHERE revision=l.original))
+            IS DISTINCT FROM (source_id,book_id,lease_id,expected) THEN
+            RAISE EXCEPTION 'Keep the original lease in this beneficiary holding' USING ERRCODE='WF409'; END IF;
+        RETURN webos_accounting.custody_details(wanted);
+    END IF;
+    IF h.kind<>'lease-deposit' OR h.accepted_at IS NULL THEN
+        RAISE EXCEPTION 'Choose the beneficiary’s accepted lease deposit' USING ERRCODE='WF409'; END IF;
+    f:=webos_accounting.tender_source(who,p.business,source_id,expected,'property-management/1-json-1');
+    IF NOT EXISTS(SELECT FROM webos_accounting.custody_lease_rows(f,h) x WHERE (x.book,x.lease)=(book_id,lease_id)) THEN
+        RAISE EXCEPTION 'Link the original signed agreement and PDF to this saved lease' USING ERRCODE='WF409'; END IF;
+    SELECT r.route INTO route_value FROM webos_accounting.route r
+        JOIN webos_teams.project source ON (source.business,source.project)=(r.business,r.source_project)
+        JOIN webos_teams.project destination ON (destination.business,destination.project)=(r.business,r.destination)
+        JOIN webos_accounting.account_mapping bank ON (bank.route,bank.source_account,bank.target_account)=(r.route,'acc-deposits',p.bank)
+        JOIN webos_accounting.account_mapping liab ON (liab.route,liab.source_account,liab.target_account)=(r.route,'acc-deposits-held',p.liability)
+        WHERE (r.business,r.source_book,r.destination_book,r.purpose,source.item,destination.item)
+            =(p.business,book_id,p.book,'rent',f.id,p.item)
+          AND (source.owner_subject,destination.owner_subject)=(who,who);
+    IF route_value IS NULL THEN
+        RAISE EXCEPTION 'Connect the lease deposit bank and liability through Property Management’s rent posting route' USING ERRCODE='WF409'; END IF;
+    INSERT INTO webos_accounting.custody_lease VALUES(wanted,f.id,webos_exchange.reference(f.subject,f.id,f.ordinal),book_id,lease_id,route_value);
+    RETURN webos_accounting.custody_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.custody_native_rows(h webos_accounting.custody_holding,p webos_accounting.custody_account)
+RETURNS TABLE(event uuid,kind text,amount bigint,day date,reference text,posted_by text,posted_item uuid,posted_ordinal bigint)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT e.event,CASE e.kind WHEN 'payment' THEN 'deposit' ELSE 'refund' END,abs(bank.amount),e.day,tx.reference,
+        d.owner_subject,d.item,d.ordinal
+    FROM webos_accounting.custody_lease x JOIN webos_accounting.event e ON e.route=x.route
+    JOIN webos_accounting.delivery d ON d.event=e.event
+    JOIN webos_property.native_revision n ON (n.owner_subject,n.item,n.ordinal)=(p.custodian,x.item,e.ordinal)
+    JOIN webos_property.book b ON (b.snapshot,b.local_id)=(n.snapshot,x.book)
+    CROSS JOIN LATERAL webos_property.rent_events(b.book) tx
+    JOIN webos_accounting.event_line bank ON (bank.event,bank.account)=(e.event,p.bank)
+    JOIN webos_accounting.event_line liability ON (liability.event,liability.account)=(e.event,p.liability)
+    WHERE x.holding=h.id AND (tx.source_key,tx.lease,tx.kind,tx.bank)=(e.source_key,x.lease,e.kind,'acc-deposits')
+      AND e.currency=p.currency AND tx.reference IS NOT NULL AND NOT tx.voided AND e.reverses IS NULL
+      AND ((e.kind='payment' AND bank.amount>0) OR (e.kind='refund' AND bank.amount<0))
+      AND liability.amount=-bank.amount AND (SELECT count(*) FROM webos_accounting.event_line ln WHERE ln.event=e.event)=2
+      AND NOT EXISTS(SELECT FROM webos_accounting.event reversal WHERE reversal.reverses=e.event)
+$$;
+
+CREATE FUNCTION webos_accounting.custody_native(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE h webos_accounting.custody_holding; p webos_accounting.custody_account;
+BEGIN
+    h:=webos_accounting.custody_access(wanted,webos_accounting.custody_actor('read'),'custodian');
+    SELECT * INTO p FROM webos_accounting.custody_account WHERE id=h.pool;
+    RETURN (SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.day,x.reference),'[]')
+        FROM webos_accounting.custody_native_rows(h,p) x WHERE NOT EXISTS(
+            SELECT FROM webos_accounting.custody_movement m WHERE m.property_event=x.event));
+END $$;
+
+CREATE FUNCTION webos_accounting.custody_check_movement(h webos_accounting.custody_holding,kind_value text,
+    amount_value bigint,day_value date,ref_value text,order_value uuid) RETURNS void
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE o webos_accounting.custody_order; collected bigint;
+BEGIN
+    IF h.accepted_at IS NULL OR day_value>(now() AT TIME ZONE 'UTC')::date THEN
+        RAISE EXCEPTION 'Choose a completed movement under signed custody terms' USING ERRCODE='WF409'; END IF;
+    IF kind_value='deposit' THEN
+        SELECT coalesce(sum(m.amount),0) INTO collected FROM webos_accounting.custody_movement m
+            WHERE m.holding=h.id AND m.kind='deposit' AND webos_accounting.custody_active(m);
+        IF day_value NOT BETWEEN h.starts AND h.ends OR collected+amount_value>h.ceiling OR order_value IS NOT NULL THEN
+            RAISE EXCEPTION 'The deposit exceeds its signed term or amount' USING ERRCODE='WF409'; END IF;
+    ELSE
+        SELECT * INTO o FROM webos_accounting.custody_order WHERE (id,holding,kind,amount,reference)
+          =(order_value,h.id,kind_value,amount_value,ref_value) AND authorized_at IS NOT NULL;
+        IF o.id IS NULL OR day_value<(o.authorized_at AT TIME ZONE 'UTC')::date
+           OR amount_value>webos_accounting.custody_available(h.id,o.id)
+           OR EXISTS(SELECT FROM webos_accounting.custody_movement m WHERE m.order_id=o.id) THEN
+            RAISE EXCEPTION 'Use this beneficiary’s signed instruction and available balance' USING ERRCODE='WF409'; END IF;
+    END IF;
+END $$;
+
+CREATE FUNCTION webos_accounting.custody_attach(wanted uuid,request_id uuid,event_value uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE h webos_accounting.custody_holding; p webos_accounting.custody_account; prior webos_accounting.custody_movement;
+    x record; order_value uuid;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    h:=webos_accounting.custody_access(wanted,webos_accounting.custody_actor('replace'),'custodian');
+    SELECT * INTO p FROM webos_accounting.custody_account WHERE id=h.pool;
+    SELECT * INTO prior FROM webos_accounting.custody_movement WHERE id=request_id OR property_event=event_value;
+    IF FOUND THEN
+        IF (prior.holding,prior.property_event) IS DISTINCT FROM (wanted,event_value) THEN
+            RAISE EXCEPTION 'This movement belongs to another receipt or beneficiary' USING ERRCODE='WF409'; END IF;
+        RETURN webos_accounting.custody_details(wanted);
+    END IF;
+    SELECT * INTO x FROM webos_accounting.custody_native_rows(h,p) n WHERE n.event=event_value;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose the posted Property Management deposit or refund for this lease' USING ERRCODE='WF409'; END IF;
+    IF x.kind='refund' THEN
+        SELECT o.id INTO order_value FROM webos_accounting.custody_order o WHERE (o.holding,o.reference)=(wanted,x.reference);
+    END IF;
+    PERFORM webos_accounting.custody_check_movement(h,x.kind,x.amount,x.day,x.reference,order_value);
+    INSERT INTO webos_accounting.custody_movement(id,pool,holding,kind,amount,day,reference,order_id,property_event,accepted)
+        VALUES(request_id,p.id,wanted,x.kind,x.amount,x.day,x.reference,order_value,event_value,
+            webos_exchange.reference(x.posted_by,x.posted_item,x.posted_ordinal));
+    RETURN webos_accounting.custody_details(wanted);
+END $$;
+
+-- Check after the existing property rent trigger has emitted its event and lines.
+CREATE FUNCTION webos_accounting.custody_guard_native_refund() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    IF EXISTS(
+          SELECT FROM webos_accounting.custody_lease l
+          JOIN webos_accounting.custody_holding h ON h.id=l.holding
+          JOIN webos_accounting.custody_account pool ON pool.id=h.pool
+          JOIN webos_property.native_revision n ON (n.owner_subject,n.item,n.ordinal)=(NEW.subject,NEW.id,NEW.ordinal)
+          JOIN webos_property.book b ON (b.snapshot,b.local_id)=(n.snapshot,l.book)
+          CROSS JOIN LATERAL webos_property.rent_events(b.book) tx
+          JOIN webos_accounting.event e ON (e.route,e.ordinal,e.source_key)=(l.route,NEW.ordinal,tx.source_key)
+          JOIN webos_accounting.event_line held ON (held.event,held.account)=(e.event,pool.liability)
+          WHERE (l.item,pool.custodian,tx.lease)=(NEW.id,NEW.subject,l.lease) AND held.amount>0 AND e.reverses IS NULL
+            AND NOT EXISTS(SELECT FROM webos_accounting.custody_order o
+                JOIN webos_accounting.event_line bank ON (bank.event,bank.account,bank.amount)=(e.event,pool.bank,-o.amount)
+                WHERE (e.kind,o.holding,o.reference,o.kind,o.amount)=('refund',h.id,tx.reference,'refund',held.amount)
+                  AND o.authorized_at IS NOT NULL AND e.day>=(o.authorized_at AT TIME ZONE 'UTC')::date
+                  AND o.amount<=webos_accounting.custody_available(h.id,o.id)
+                  AND NOT EXISTS(SELECT FROM webos_accounting.custody_movement m WHERE m.order_id=o.id))) THEN
+        RAISE EXCEPTION 'This custody refund requires the named beneficiary’s signed instruction' USING ERRCODE='WF409'; END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER zz_custody_guard_native_refund AFTER INSERT ON webos_files.revision
+FOR EACH ROW WHEN (NEW.codec='property-management/1-json-1')
+EXECUTE FUNCTION webos_accounting.custody_guard_native_refund();
+
+CREATE FUNCTION webos_accounting.custody_originals(wanted uuid,source_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.custody_actor('read'); h webos_accounting.custody_holding;
+    p webos_accounting.custody_account; f webos_files.current_app_project;
+BEGIN
+    h:=webos_accounting.custody_access(wanted,who,'custodian');
+    SELECT * INTO p FROM webos_accounting.custody_account WHERE id=h.pool;
+    f:=webos_accounting.tender_source(who,p.business,source_id,expected,'records/1-json-1');
+    RETURN (SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.name,x.key),'[]') FROM webos_accounting.tender_originals(f) x
+        WHERE NOT EXISTS(SELECT FROM webos_accounting.custody_movement m WHERE m.pdf=x.digest));
+END $$;
+
+CREATE FUNCTION webos_accounting.custody_record(wanted uuid,request_id uuid,source_id uuid,expected text,bank_proof jsonb)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.custody_actor('replace'); h webos_accounting.custody_holding; p webos_accounting.custody_account;
+    prior webos_accounting.custody_movement; f webos_files.current_app_project; src record; b webos_accounting.book;
+    kind_value text:=bank_proof->>'kind'; ref_value text:=bank_proof->>'reference'; day_value date:=(bank_proof->>'day')::date;
+    amount_value bigint:=(bank_proof->>'amount')::bigint; order_value uuid:=(bank_proof->>'orderId')::uuid;
+    delta bigint; lines jsonb; journal_doc jsonb; recorded bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    h:=webos_accounting.custody_access(wanted,who,'custodian');
+    SELECT * INTO p FROM webos_accounting.custody_account WHERE id=h.pool;
+    IF h.kind='lease-deposit' THEN RAISE EXCEPTION 'Use the original Property Management movement for this lease' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO prior FROM webos_accounting.custody_movement WHERE id=request_id;
+    IF FOUND THEN
+        IF (prior.holding,prior.kind,prior.amount,prior.day,prior.reference,prior.order_id,prior.pdf,
+             (SELECT token FROM webos_exchange.revision_info WHERE revision=prior.evidence)) IS DISTINCT FROM
+             (wanted,kind_value,amount_value,day_value,ref_value,order_value,bank_proof->>'digest',expected) THEN
+            RAISE EXCEPTION 'Keep the original bank evidence and movement' USING ERRCODE='WF409'; END IF;
+        RETURN webos_accounting.custody_details(wanted);
+    END IF;
+    PERFORM webos_accounting.custody_check_movement(h,kind_value,amount_value,day_value,ref_value,order_value);
+    f:=webos_accounting.tender_source(who,p.business,source_id,expected,'records/1-json-1');
+    SELECT * INTO src FROM webos_accounting.tender_originals(f) x WHERE (x.key,x.digest)=(bank_proof->>'original',bank_proof->>'digest');
+    IF NOT FOUND OR EXISTS(SELECT FROM webos_accounting.custody_movement m WHERE m.pdf=src.digest OR (m.pool,m.reference)=(p.id,ref_value)) THEN
+        RAISE EXCEPTION 'Use the unused original bank receipt for this movement' USING ERRCODE='WF409'; END IF;
+    recorded:=webos_exchange.reference(f.subject,f.id,f.ordinal);
+    f:=webos_accounting.tender_source(who,p.business,p.item,NULL,'accounting/1-json-1');
+    SELECT * INTO b FROM webos_accounting.tender_books(f,p.currency) x WHERE x.local_id=p.book;
+    IF NOT webos_accounting.custody_chart(b,p.bank,p.liability) OR coalesce(b.backup_header#>>'{settings,closeDate}','')>=day_value::text THEN
+        RAISE EXCEPTION 'Use the original custody accounts in an open Accounting period' USING ERRCODE='WF409'; END IF;
+    delta:=CASE kind_value WHEN 'deposit' THEN amount_value ELSE -amount_value END;
+    lines:=jsonb_build_array(webos_accounting.tender_line(p.bank,delta,ref_value),
+        webos_accounting.tender_line(p.liability,-delta,h.title));
+    journal_doc:=jsonb_build_object('id','custody-'||request_id,'num',ref_value,'type','journal','date',day_value,
+        'memo',h.title||' · '||kind_value||' · '||ref_value,'lines',lines);
+    INSERT INTO webos_accounting.custody_movement(id,pool,holding,kind,amount,day,reference,order_id,evidence,pdf,filename,journal)
+        VALUES(request_id,p.id,wanted,kind_value,amount_value,day_value,ref_value,order_value,recorded,src.digest,src.name,journal_doc);
+    recorded:=webos_accounting.tender_write(f,b,journal_doc,who);
+    UPDATE webos_accounting.custody_movement SET accepted=recorded WHERE id=request_id;
+    RETURN webos_accounting.custody_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.custody_keep_journals() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    IF EXISTS(SELECT FROM webos_accounting.custody_movement m JOIN webos_accounting.custody_account p ON p.id=m.pool
+        WHERE (p.custodian,p.item)=(NEW.subject,NEW.id) AND m.journal IS NOT NULL AND NOT EXISTS(
+            SELECT FROM webos_accounting.snapshot s JOIN webos_accounting.book b USING(snapshot)
+            JOIN webos_accounting.record r ON (r.book,r.collection,r.id)=(b.book,'txns',m.journal->>'id')
+            WHERE (s.owner_subject,s.item,s.ordinal,b.local_id)=(NEW.subject,NEW.id,NEW.ordinal,p.book)
+              AND b.backup_header#>>'{settings,currency}'=p.currency
+              AND r.fields-ARRAY['attachments','createdAt','updatedAt']=m.journal-ARRAY['id','lines']
+              AND (SELECT jsonb_agg(n.fields||jsonb_build_object('accountId',n.account,'debit',n.debit,'credit',n.credit)
+                   ORDER BY n.position) FROM webos_accounting.journal_line n WHERE (n.book,n.txn)=(b.book,r.id))=m.journal->'lines'))
+    THEN RAISE EXCEPTION 'Keep the signed custody bank movements in the original book' USING ERRCODE='WF409'; END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER custody_keep_journals AFTER INSERT ON webos_files.revision
+FOR EACH ROW WHEN (NEW.codec='accounting/1-json-1') EXECUTE FUNCTION webos_accounting.custody_keep_journals();
+
+REVOKE ALL ON webos_accounting.custody_account,webos_accounting.custody_holding,webos_accounting.custody_lease,
+    webos_accounting.custody_order,webos_accounting.custody_movement FROM PUBLIC;
+DO $$
+DECLARE entry regprocedure;
+BEGIN
+    FOR entry IN SELECT p.oid::regprocedure FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+       WHERE n.nspname='webos_accounting' AND starts_with(p.proname,'custody_') LOOP
+        EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC',entry);
+    END LOOP;
+END $$;
+GRANT EXECUTE ON FUNCTION webos_accounting.custody_list(),webos_accounting.custody_overview(uuid),webos_accounting.custody_details(uuid),
+    webos_accounting.custody_books(uuid,text,uuid,text),webos_accounting.custody_start(uuid,uuid,text,text,uuid,text,text,text,text),
+    webos_accounting.custody_options(uuid,uuid,text),webos_accounting.custody_offer(uuid,uuid,uuid,text,jsonb),
+    webos_accounting.custody_accept(uuid,text),webos_accounting.custody_pdf(uuid,uuid),
+    webos_accounting.custody_order_request(uuid,uuid,text,bigint,text,text),webos_accounting.custody_authorize(uuid,uuid,text),
+    webos_accounting.custody_leases(uuid,uuid,text),webos_accounting.custody_link_lease(uuid,uuid,text,text,text),
+    webos_accounting.custody_native(uuid),webos_accounting.custody_attach(uuid,uuid,uuid),
+    webos_accounting.custody_originals(uuid,uuid,text),webos_accounting.custody_record(uuid,uuid,uuid,text,jsonb)
+    TO :"files_role";
+COMMIT;

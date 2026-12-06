@@ -121,6 +121,27 @@ EXTERNAL_FX_FIELDS = {
 }
 EXTERNAL_FX_READS = ('external-fx-list', 'external-fx-people', 'external-fx-details', 'external-fx-originals',
                      'external-fx-download', 'external-fx-books')
+CUSTODY_FIELDS = {
+    'custody-list': (),
+    'custody-overview': ('pool',),
+    'custody-details': ('holding',),
+    'custody-books': ('team', 'currency', *TENDER_SOURCE),
+    'custody-start': ('pool', 'team', 'title', 'currency', *TENDER_SOURCE, 'book', 'bank', 'liability'),
+    'custody-options': ('pool', *TENDER_SOURCE),
+    'custody-offer': ('holding', 'pool', *TENDER_SOURCE, 'terms'),
+    'custody-accept': ('holding', 'proof'),
+    'custody-pdf': ('holding', 'movementId'),
+    'custody-order-request': ('holding', 'orderId', 'kind', 'amount', 'reference', 'scope'),
+    'custody-authorize': ('holding', 'orderId', 'proof'),
+    'custody-leases': ('holding', *TENDER_SOURCE),
+    'custody-link-lease': ('holding', *TENDER_SOURCE, 'book', 'lease'),
+    'custody-native': ('holding',),
+    'custody-attach': ('holding', 'requestId', 'event'),
+    'custody-originals': ('holding', *TENDER_SOURCE),
+    'custody-record': ('holding', 'requestId', *TENDER_SOURCE, 'evidence'),
+}
+CUSTODY_READS = ('custody-list', 'custody-overview', 'custody-details', 'custody-books', 'custody-options',
+                 'custody-pdf', 'custody-leases', 'custody-native', 'custody-originals')
 
 
 def identifier(value):
@@ -462,6 +483,89 @@ def external_fx_request(store, principal, request):
     return result
 
 
+def custody_terms(value):
+    if not isinstance(value, dict):
+        raise Denied('Review the original custody agreement')
+    exact(value, ('beneficiary', 'kind', 'agreement', 'document', 'digest', 'refundTo', 'releaseTo'))
+    kind = value['kind']
+    if kind not in ('lease-deposit', 'restricted-funds', 'client-funds'):
+        raise Denied('Choose the kind of funds held')
+    release_to = value['releaseTo']
+    if (kind == 'lease-deposit') != (release_to is None):
+        raise Denied('Choose the destinations allowed by these custody terms')
+    return Jsonb({
+        'beneficiary': tender_person(value['beneficiary']), 'kind': kind,
+        'agreement': tender_text(value['agreement'], 160), 'document': tender_text(value['document'], 160),
+        'digest': restricted_digest(value['digest']), 'refundTo': tender_text(value['refundTo'], 160),
+        'releaseTo': None if release_to is None else tender_text(release_to, 160),
+    })
+
+
+def custody_evidence(value):
+    if not isinstance(value, dict):
+        raise Denied('Review the original cleared bank receipt')
+    exact(value, ('kind', 'amount', 'day', 'reference', 'orderId', 'original', 'digest'))
+    if value['kind'] not in ('deposit', 'release', 'refund'):
+        raise Denied('Choose a custody movement')
+    return Jsonb({
+        'kind': value['kind'], 'amount': integer(value['amount'], 1, 90_071_992_547_409),
+        'day': external_fx_day(value['day']).isoformat(), 'reference': tender_text(value['reference'], 120),
+        'orderId': None if value['orderId'] is None else identifier(value['orderId']),
+        'original': tender_text(value['original'], 384), 'digest': restricted_digest(value['digest']),
+    })
+
+
+def custody_value(request, field):
+    value = request[field]
+    if field == 'movementId' and value is None:
+        return None
+    if field in ('pool', 'holding', 'team', 'project', 'movementId', 'orderId', 'requestId', 'event'):
+        return UUID(identifier(value))
+    if field == 'revision':
+        return project_revision(identifier(request['project']), value)
+    if field == 'currency':
+        if isinstance(value, str) and re.fullmatch('[A-Z]{3}', value) and value != 'XCC':
+            return value
+        raise Denied('Choose the custody bank currency')
+    if field == 'terms':
+        return custody_terms(value)
+    if field == 'evidence':
+        return custody_evidence(value)
+    if field == 'proof':
+        return restricted_digest(value)
+    if field == 'amount':
+        return integer(value, 1, 90_071_992_547_409)
+    if field == 'kind':
+        if value in ('release', 'refund'):
+            return value
+        raise Denied('Choose a release or refund')
+    return tender_text(value, 500 if field == 'scope' else 120 if field == 'reference' else 160)
+
+
+def custody_request(store, principal, request):
+    if principal.kind != 'registered':
+        raise Denied('Sign in for beneficiary custody')
+    operation = request['operation']
+    fields = CUSTODY_FIELDS[operation]
+    exact(request, ('resource', 'operation', *fields))
+    values = tuple(custody_value(request, field) for field in fields)
+    transaction = store.tree if operation in CUSTODY_READS else store.mutation
+    command = operation.replace('-', '_')
+    placeholders = ','.join('%s' for _ in fields)
+    with transaction(principal) as db:
+        try:
+            result, = db.execute(f'SELECT webos_accounting.{command}({placeholders})', values).fetchone()
+        except psycopg.errors.InsufficientPrivilege as error:
+            raise web.HTTPForbidden(text='This custody action is unavailable to your account') from error
+        except psycopg.Error as error:
+            if error.sqlstate == 'WF409':
+                raise web.HTTPConflict(text=error.diag.message_primary) from error
+            raise
+    if operation == 'custody-record' and store.on_project_activity:
+        store.on_project_activity(principal)
+    return result
+
+
 def project_receipt(row):
     project, title, revision, digest, size = row[:5]
     return {'id': str(project), 'title': title, 'acceptedRevision': revision, 'sha256': digest, 'bytes': size}
@@ -520,6 +624,8 @@ def dispatch(store, principal, request):
         return restricted_request(store, principal, request)
     if op in EXTERNAL_FX_FIELDS:
         return external_fx_request(store, principal, request)
+    if op in CUSTODY_FIELDS:
+        return custody_request(store, principal, request)
     if op not in ('undo-statement', 'undo-app-statement'):
         raise Denied('Unknown Accounting operation')
     catalog = op == 'undo-app-statement'

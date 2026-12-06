@@ -46,6 +46,8 @@ export function mount(host) {
       installCargoClaims(studio,context,controller.signal,manifest.id);
       const {installVendorBillReview} = await import('./vendor-bill-review.mjs');
       installVendorBillReview(studio,context,controller.signal,manifest.id);
+      const {installBeneficiaryCustody} = await import('./beneficiary-custody.mjs');
+      installBeneficiaryCustody(studio,context,controller.signal,manifest.id);
       const {installOutsideExchange} = await import('./outside-exchange.mjs');
       installOutsideExchange(studio,context,controller.signal,manifest.id);
       const {installRestrictedGrants} = await import('./restricted-grants.mjs');
