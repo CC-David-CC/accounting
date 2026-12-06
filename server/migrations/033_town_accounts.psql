@@ -236,6 +236,10 @@ BEGIN
                 INSERT INTO webos_accounting.town_accounts_delivery_part VALUES(nonce,part,envelope);
             END IF;
             position:=position+1;
+            data:=webos_files.revision_bytes(file_doc->>'subject',(file_doc->>'item')::uuid,(file_doc->>'ordinal')::bigint);
+            IF (file_doc->>'sha256') IS DISTINCT FROM encode(sha256(data),'hex') THEN
+                RAISE EXCEPTION 'The stored supporting edition could not be verified' USING ERRCODE='WB409'; END IF;
+            INSERT INTO webos_files.content(bytes) VALUES(data) ON CONFLICT DO NOTHING;
             ref:=webos_exchange.reference(file_doc->>'subject',(file_doc->>'item')::uuid,(file_doc->>'ordinal')::bigint);
             INSERT INTO webos_exchange.original VALUES(ref,native_key,file_doc->>'sha256') ON CONFLICT DO NOTHING;
             INSERT INTO webos_exchange.payload(offer,pos,filename,source,original_key)
