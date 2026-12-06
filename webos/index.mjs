@@ -48,6 +48,8 @@ export function mount(host) {
       installVendorBillReview(studio,context,controller.signal,manifest.id);
       const {installBeneficiaryCustody} = await import('./beneficiary-custody.mjs');
       installBeneficiaryCustody(studio,context,controller.signal,manifest.id);
+      const {installCommercialLoans} = await import('./commercial-loans.mjs');
+      installCommercialLoans(studio,context,controller.signal,manifest.id);
       const {installOutsideExchange} = await import('./outside-exchange.mjs');
       installOutsideExchange(studio,context,controller.signal,manifest.id);
       const {installRestrictedGrants} = await import('./restricted-grants.mjs');

@@ -1,0 +1,484 @@
+BEGIN;
+
+CREATE TABLE webos_accounting.commercial_loan (
+    id uuid PRIMARY KEY,
+    lender uuid NOT NULL REFERENCES webos_teams.business,
+    lender_signer text NOT NULL REFERENCES webos_identity.subject,
+    lender_books text NOT NULL REFERENCES webos_identity.subject,
+    borrower uuid NOT NULL REFERENCES webos_teams.business,
+    borrower_signer text NOT NULL REFERENCES webos_identity.subject,
+    borrower_books text REFERENCES webos_identity.subject,
+    title text NOT NULL,
+    principal bigint NOT NULL CHECK(principal BETWEEN 1 AND 90071992547409),
+    starts date NOT NULL,
+    maturity date NOT NULL CHECK(maturity>=starts),
+    source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    source_item uuid NOT NULL,
+    agreement text NOT NULL,
+    pdf text NOT NULL REFERENCES webos_files.content,
+    filename text NOT NULL,
+    terms jsonb NOT NULL,
+    proof text NOT NULL,
+    offered_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    accepted_at timestamptz,
+    wallet_reference uuid UNIQUE,
+    UNIQUE(lender,source_item,agreement),
+    CHECK(lender<>borrower AND lender_signer<>borrower_signer),
+    CHECK((accepted_at IS NULL)=(borrower_books IS NULL) AND (accepted_at IS NULL)=(wallet_reference IS NULL))
+);
+
+CREATE TABLE webos_accounting.commercial_loan_installment (
+    loan uuid NOT NULL REFERENCES webos_accounting.commercial_loan,
+    position integer NOT NULL CHECK(position BETWEEN 1 AND 60),
+    due_on date NOT NULL,
+    principal bigint NOT NULL CHECK(principal>0),
+    interest bigint NOT NULL CHECK(interest>=0),
+    PRIMARY KEY(loan,position),
+    UNIQUE(loan,due_on)
+);
+
+CREATE TABLE webos_accounting.commercial_loan_payment (
+    loan uuid NOT NULL REFERENCES webos_accounting.commercial_loan,
+    operation bigint NOT NULL UNIQUE REFERENCES webos_ledger.operations,
+    installment integer,
+    paid_on date NOT NULL,
+    principal bigint NOT NULL CHECK(principal>=0),
+    interest bigint NOT NULL CHECK(interest>=0),
+    fee bigint NOT NULL CHECK(fee>=0),
+    PRIMARY KEY(loan,operation),
+    FOREIGN KEY(loan,installment) REFERENCES webos_accounting.commercial_loan_installment,
+    CHECK(principal+interest>0 AND (installment IS NOT NULL OR interest=0))
+);
+CREATE UNIQUE INDEX commercial_loan_one_advance
+    ON webos_accounting.commercial_loan_payment(loan) WHERE installment IS NULL;
+
+CREATE TABLE webos_accounting.commercial_loan_binding (
+    loan uuid NOT NULL REFERENCES webos_accounting.commercial_loan,
+    side text NOT NULL CHECK(side IN ('lender','borrower')),
+    item uuid NOT NULL,
+    original bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    book text NOT NULL,
+    mapping jsonb NOT NULL,
+    PRIMARY KEY(loan,side)
+);
+
+CREATE TABLE webos_accounting.commercial_loan_journal (
+    loan uuid NOT NULL,
+    operation bigint NOT NULL,
+    side text NOT NULL,
+    journal jsonb NOT NULL,
+    revision bigint REFERENCES webos_exchange.file_revision,
+    PRIMARY KEY(loan,operation,side),
+    FOREIGN KEY(loan,operation) REFERENCES webos_accounting.commercial_loan_payment,
+    FOREIGN KEY(loan,side) REFERENCES webos_accounting.commercial_loan_binding
+);
+
+CREATE FUNCTION webos_accounting.commercial_loan_actor(access_mode text) RETURNS text
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for(access_mode);
+BEGIN
+    IF NOT EXISTS(SELECT FROM unnest(ARRAY['contracts','accounting','invoicing']) app
+        WHERE webos_files.app_available_to(app,who)) THEN
+        RAISE EXCEPTION 'Sign in for commercial loans' USING ERRCODE='42501'; END IF;
+    RETURN who;
+END $$;
+
+CREATE FUNCTION webos_accounting.commercial_loan_bookkeeper(team uuid,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT webos_files.app_available_to('accounting',who)
+      AND (webos_business.owns(team,who) OR webos_business.allowed(team,team,who,'bookkeep'))
+$$;
+
+CREATE FUNCTION webos_accounting.commercial_loan_bookkeepers(team uuid) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username),'[]')
+    FROM webos_identity.account a WHERE NOT a.disabled AND webos_accounting.commercial_loan_bookkeeper(team,a.subject)
+$$;
+
+CREATE FUNCTION webos_accounting.commercial_loan_roles(l webos_accounting.commercial_loan,who text) RETURNS text[]
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT array_remove(ARRAY[
+        CASE WHEN l.lender_signer=who AND webos_accounting.tender_buyer(l.lender,who) THEN 'lender-manager' END,
+        CASE WHEN l.lender_books=who AND webos_accounting.commercial_loan_bookkeeper(l.lender,who) THEN 'lender-books' END,
+        CASE WHEN l.borrower_signer=who AND webos_accounting.tender_buyer(l.borrower,who)
+             AND (l.accepted_at IS NOT NULL OR webos_accounting.shared_customer(l.lender,who)) THEN 'borrower-manager' END,
+        CASE WHEN l.borrower_books=who AND webos_accounting.commercial_loan_bookkeeper(l.borrower,who) THEN 'borrower-books' END
+    ],NULL)
+$$;
+
+CREATE FUNCTION webos_accounting.commercial_loan_access(wanted uuid,who text,required_role text DEFAULT NULL)
+RETURNS webos_accounting.commercial_loan LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE loan_row webos_accounting.commercial_loan; roles text[];
+BEGIN
+    SELECT * INTO loan_row FROM webos_accounting.commercial_loan WHERE id=wanted;
+    roles:=webos_accounting.commercial_loan_roles(loan_row,who);
+    IF loan_row.id IS NULL OR cardinality(roles)=0 OR (required_role IS NOT NULL AND NOT required_role=ANY(roles)) THEN
+        RAISE EXCEPTION 'This loan is unavailable to your account' USING ERRCODE='42501'; END IF;
+    RETURN loan_row;
+END $$;
+
+CREATE FUNCTION webos_accounting.commercial_loan_purpose(wallet_reference uuid,position_value integer) RETURNS text
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    SELECT 'Loan '||wallet_reference||CASE WHEN position_value IS NULL THEN ' advance' ELSE ' installment '||position_value END
+$$;
+
+CREATE FUNCTION webos_accounting.commercial_loan_originals(f webos_files.current_app_project)
+RETURNS TABLE(agreement text,document text,digest text,title text,name text,principal bigint,starts date,maturity date)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT x.contract,x.document,x.digest,c.title,x.details->>'name',c.amount::bigint,
+        nullif(c.starts,'')::date,nullif(c.ends,'')::date
+    FROM webos_field_service.start_client_documents(f) x
+    JOIN webos_contracts.book b ON (b.owner_subject,b.item,b.ordinal)=(f.subject,f.id,f.ordinal)
+    JOIN webos_contracts.contract c ON (c.book,c.id)=(b.book,x.contract)
+    WHERE c.currency='XCC' AND c.amount BETWEEN 1 AND 90071992547409 AND trunc(c.amount)=c.amount
+      AND coalesce(c.billing,'one-time')='one-time' AND nullif(c.starts,'') IS NOT NULL AND nullif(c.ends,'') IS NOT NULL
+$$;
+
+CREATE FUNCTION webos_accounting.commercial_loan_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.commercial_loan_actor('read');
+BEGIN
+    RETURN jsonb_build_object('businesses',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.id,'name',b.name)
+        ORDER BY b.name),'[]') FROM webos_teams.business b WHERE webos_accounting.tender_buyer(b.id,who)),
+        'loans',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',l.id,'title',l.title)
+        ORDER BY l.offered_at DESC,l.id),'[]') FROM webos_accounting.commercial_loan l
+        WHERE cardinality(webos_accounting.commercial_loan_roles(l,who))>0));
+END $$;
+
+CREATE FUNCTION webos_accounting.commercial_loan_options(team uuid,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.commercial_loan_actor('read'); f webos_files.current_app_project;
+BEGIN
+    IF NOT webos_accounting.tender_buyer(team,who) THEN
+        RAISE EXCEPTION 'Use the lender’s authorized manager account' USING ERRCODE='42501'; END IF;
+    f:=webos_accounting.tender_source(who,team,project_id,expected,'contracts/1-json-1');
+    RETURN jsonb_build_object('originals',(SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.title,x.name),'[]')
+        FROM webos_accounting.commercial_loan_originals(f) x), 'bookkeepers',webos_accounting.commercial_loan_bookkeepers(team),
+        'borrowers',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.id,'signer',a.subject,'name',b.name,'username',a.username)
+        ORDER BY b.name,a.username),'[]') FROM webos_business.ownership o
+        JOIN webos_teams.business b ON b.id=o.business JOIN webos_identity.account a ON a.subject=o.owner
+        WHERE b.id<>team AND a.subject<>who AND o.until_at IS NULL AND NOT a.disabled
+          AND webos_accounting.shared_customer(team,a.subject) AND webos_accounting.tender_buyer(b.id,a.subject)
+          AND webos_files.app_available_to('contracts',a.subject)));
+END $$;
+
+CREATE FUNCTION webos_accounting.commercial_loan_details(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.commercial_loan_actor('read');
+    l webos_accounting.commercial_loan:=webos_accounting.commercial_loan_access(wanted,who);
+    roles text[]:=webos_accounting.commercial_loan_roles(l,who); advanced bigint; repaid bigint; paid_interest bigint;
+BEGIN
+    SELECT coalesce(sum(principal) FILTER(WHERE installment IS NULL),0),
+           coalesce(sum(principal) FILTER(WHERE installment IS NOT NULL),0),coalesce(sum(interest),0)
+      INTO advanced,repaid,paid_interest FROM webos_accounting.commercial_loan_payment WHERE loan=wanted;
+    RETURN jsonb_build_object('id',wanted,'title',l.title,'roles',roles,'proof',l.proof,'accepted',l.accepted_at,
+        'lender',jsonb_build_object('id',l.lender,'name',(SELECT name FROM webos_teams.business WHERE id=l.lender)),
+        'borrower',jsonb_build_object('id',l.borrower,'name',(SELECT name FROM webos_teams.business WHERE id=l.borrower)),
+        'bookkeepers',CASE WHEN l.accepted_at IS NULL AND 'borrower-manager'=ANY(roles)
+             THEN webos_accounting.commercial_loan_bookkeepers(l.borrower) ELSE '[]'::jsonb END,
+        'original',l.filename,'digest',l.pdf,'starts',l.starts,'maturity',l.maturity,'principal',l.principal::text,
+        'advanced',advanced::text,'repaidPrincipal',repaid::text,'paidInterest',paid_interest::text,'outstanding',(advanced-repaid)::text,
+        'advancePurpose',webos_accounting.commercial_loan_purpose(l.wallet_reference,NULL),
+        'schedule',(SELECT coalesce(jsonb_agg(jsonb_build_object('position',i.position,'dueOn',i.due_on,
+            'principal',i.principal::text,'interest',i.interest::text,'paidPrincipal',coalesce(p.principal,0)::text,
+            'paidInterest',coalesce(p.interest,0)::text,'purpose',webos_accounting.commercial_loan_purpose(l.wallet_reference,i.position))
+            ORDER BY i.position),'[]') FROM webos_accounting.commercial_loan_installment i
+            LEFT JOIN LATERAL (SELECT sum(principal) AS principal,sum(interest) AS interest
+                FROM webos_accounting.commercial_loan_payment p WHERE (p.loan,p.installment)=(wanted,i.position)) p ON true
+            WHERE i.loan=wanted),
+        'bindings',(SELECT coalesce(jsonb_object_agg(b.side,jsonb_build_object('project',b.item,'book',b.book)),'{}')
+            FROM webos_accounting.commercial_loan_binding b WHERE b.loan=wanted
+              AND roles&&ARRAY[b.side||'-manager',b.side||'-books']),
+        'payments',(SELECT coalesce(jsonb_agg(jsonb_build_object('reference',o.reference,'installment',p.installment,
+            'date',p.paid_on,'principal',p.principal::text,'interest',p.interest::text,'fee',p.fee::text,
+            'journals',(SELECT coalesce(jsonb_object_agg(j.side,r.token),'{}')
+                FROM webos_accounting.commercial_loan_journal j JOIN webos_exchange.revision_info r ON r.revision=j.revision
+                WHERE (j.loan,j.operation)=(p.loan,p.operation) AND roles&&ARRAY[j.side||'-manager',j.side||'-books']))
+            ORDER BY o.seq),'[]')
+            FROM webos_accounting.commercial_loan_payment p JOIN webos_ledger.operations o ON o.seq=p.operation WHERE p.loan=wanted));
+END $$;
+
+CREATE FUNCTION webos_accounting.commercial_loan_offer(wanted uuid,team uuid,project_id uuid,expected text,terms_doc jsonb)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.commercial_loan_actor('replace'); prior webos_accounting.commercial_loan;
+    borrower_team uuid:=(terms_doc->>'borrower')::uuid; borrower_person text:=terms_doc->>'borrowerSigner';
+    bookkeeper text:=terms_doc->>'bookkeeper'; f webos_files.current_app_project; original record; origin bigint;
+    request_doc jsonb:=jsonb_build_array(team,project_id,expected,terms_doc); schedule_principal numeric;
+    schedule_interest numeric; first_due date; last_due date; valid_order boolean;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF NOT webos_accounting.tender_buyer(team,who)
+      OR borrower_team=team OR borrower_person=who OR NOT webos_business.owns(borrower_team,borrower_person)
+      OR NOT webos_accounting.tender_buyer(borrower_team,borrower_person)
+      OR NOT webos_accounting.shared_customer(team,borrower_person)
+      OR NOT webos_accounting.commercial_loan_bookkeeper(team,bookkeeper) THEN
+        RAISE EXCEPTION 'Choose an authorized lender, borrower organization and lender bookkeeper' USING ERRCODE='42501'; END IF;
+    SELECT * INTO prior FROM webos_accounting.commercial_loan WHERE id=wanted;
+    IF FOUND THEN
+        IF (prior.lender_signer,prior.terms) IS DISTINCT FROM (who,request_doc) THEN
+            RAISE EXCEPTION 'This reference records different loan terms' USING ERRCODE='WF409'; END IF;
+        RETURN webos_accounting.commercial_loan_details(wanted);
+    END IF;
+    f:=webos_accounting.tender_source(who,team,project_id,expected,'contracts/1-json-1');
+    SELECT * INTO original FROM webos_accounting.commercial_loan_originals(f) x
+      WHERE (x.agreement,x.document,x.digest)=(terms_doc->>'agreement',terms_doc->>'document',terms_doc->>'digest');
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose the original dated regular CC loan agreement' USING ERRCODE='WF409'; END IF;
+    SELECT sum(principal),sum(interest),min(due),max(due),bool_and(previous IS NULL OR previous<due)
+      INTO schedule_principal,schedule_interest,first_due,last_due,valid_order
+    FROM (SELECT (x.value->>'principal')::bigint AS principal,(x.value->>'interest')::bigint AS interest,
+        (x.value->>'dueOn')::date AS due,lag((x.value->>'dueOn')::date) OVER(ORDER BY x.ordinality) AS previous
+        FROM jsonb_array_elements(terms_doc->'schedule') WITH ORDINALITY x) schedule;
+    IF schedule_principal IS DISTINCT FROM original.principal OR schedule_principal+schedule_interest>90071992547409
+       OR valid_order IS DISTINCT FROM true OR first_due<original.starts OR last_due<>original.maturity THEN
+        RAISE EXCEPTION 'Schedule the entire principal, use increasing due dates, and end on the agreement maturity date' USING ERRCODE='WF409'; END IF;
+    origin:=webos_exchange.reference(f.subject,f.id,f.ordinal);
+    IF EXISTS(SELECT FROM webos_accounting.commercial_loan l WHERE (l.lender,l.source_item,l.agreement)=(team,f.id,original.agreement)) THEN
+        RAISE EXCEPTION 'This original agreement already records a loan' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_teams.bind_app_project(team,f.id,expected,'contracts/1-json-1');
+    INSERT INTO webos_accounting.commercial_loan(id,lender,lender_signer,lender_books,borrower,borrower_signer,title,
+        principal,starts,maturity,source,source_item,agreement,pdf,filename,terms,proof)
+      VALUES(wanted,team,who,bookkeeper,borrower_team,borrower_person,original.title,original.principal,original.starts,original.maturity,
+        origin,f.id,original.agreement,original.digest,original.name,request_doc,
+        encode(sha256(convert_to(jsonb_build_array(wanted,who,origin,request_doc)::text,'UTF8')),'hex'));
+    INSERT INTO webos_accounting.commercial_loan_installment
+      SELECT wanted,x.ordinality,(x.value->>'dueOn')::date,(x.value->>'principal')::bigint,(x.value->>'interest')::bigint
+      FROM jsonb_array_elements(terms_doc->'schedule') WITH ORDINALITY x;
+    RETURN webos_accounting.commercial_loan_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.commercial_loan_accept(wanted uuid,proof_value text,bookkeeper text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.commercial_loan_actor('replace'); l webos_accounting.commercial_loan;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    l:=webos_accounting.commercial_loan_access(wanted,who,'borrower-manager');
+    IF proof_value<>l.proof OR (l.accepted_at IS NOT NULL AND l.borrower_books<>bookkeeper) THEN
+        RAISE EXCEPTION 'Reopen the original loan terms and keep the signed bookkeeper' USING ERRCODE='WF409'; END IF;
+    IF NOT webos_accounting.commercial_loan_bookkeeper(l.borrower,bookkeeper) THEN
+        RAISE EXCEPTION 'Choose the borrower’s authorized bookkeeper' USING ERRCODE='42501'; END IF;
+    UPDATE webos_accounting.commercial_loan SET accepted_at=clock_timestamp(),borrower_books=bookkeeper,wallet_reference=gen_random_uuid()
+      WHERE id=wanted AND accepted_at IS NULL;
+    RETURN webos_accounting.commercial_loan_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.commercial_loan_pdf(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE l webos_accounting.commercial_loan:=webos_accounting.commercial_loan_access(wanted,webos_accounting.commercial_loan_actor('read'));
+BEGIN
+    RETURN (SELECT jsonb_build_object('name',l.filename,'sha256',l.pdf,'data',encode(f.bytes,'base64'))
+      FROM webos_files.content f WHERE f.digest=l.pdf);
+END $$;
+
+CREATE FUNCTION webos_accounting.commercial_loan_attach(wanted uuid,position_value integer,reference_value text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.commercial_loan_actor('replace'); l webos_accounting.commercial_loan;
+    payer uuid; payee uuid; op webos_ledger.operations; prior webos_accounting.commercial_loan_payment;
+    entry webos_accounting.commercial_loan_installment; last_principal bigint; last_interest bigint;
+    payment_principal bigint; payment_interest bigint; paid_day date;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    l:=webos_accounting.commercial_loan_access(wanted,who,CASE WHEN position_value IS NULL THEN 'lender-manager' ELSE 'borrower-manager' END);
+    payer:=CASE WHEN position_value IS NULL THEN l.lender ELSE l.borrower END;
+    payee:=CASE WHEN position_value IS NULL THEN l.borrower ELSE l.lender END;
+
+    SELECT o.* INTO op FROM webos_ledger.operations o
+      JOIN webos_business.transfer_signature s ON s.operation=o.seq
+      WHERE o.reference=reference_value AND (o.subject,o.kind,o.status,s.signer,s.purpose)=
+        ('party:'||payer,'transfer','posted',who,webos_accounting.commercial_loan_purpose(l.wallet_reference,position_value))
+      AND o.created_at>=floor(extract(epoch FROM l.accepted_at))
+      AND EXISTS(SELECT FROM webos_ledger.movements m WHERE (m.operation,m.source,m.destination,m.amount)=
+         (o.seq,'regular:party:'||payer,'regular:party:'||payee,o.amount))
+      AND (o.transfer_fee=0 OR EXISTS(SELECT FROM webos_ledger.movements m WHERE (m.operation,m.source,m.destination,m.amount)=
+         (o.seq,'regular:party:'||payer,'treasury',o.transfer_fee)));
+    IF NOT FOUND OR op.amount::numeric+op.transfer_fee>90071992547409 THEN
+        RAISE EXCEPTION 'Enter the posted Ledger transfer you signed for the displayed organizations and payment purpose' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO prior FROM webos_accounting.commercial_loan_payment WHERE operation=op.seq;
+    IF FOUND THEN
+        IF prior.loan<>wanted OR prior.installment IS DISTINCT FROM position_value THEN
+            RAISE EXCEPTION 'That Ledger receipt has already been matched' USING ERRCODE='WF409'; END IF;
+        RETURN webos_accounting.commercial_loan_details(wanted);
+    END IF;
+
+    paid_day:=(to_timestamp(op.created_at) AT TIME ZONE 'UTC')::date;
+    SELECT * INTO prior FROM webos_accounting.commercial_loan_payment WHERE loan=wanted AND installment IS NULL;
+    IF position_value IS NULL THEN
+        IF prior.operation IS NOT NULL OR op.amount<>l.principal OR paid_day NOT BETWEEN l.starts AND l.maturity THEN
+            RAISE EXCEPTION 'Match the one full advance within the dates in the signed agreement' USING ERRCODE='WF409'; END IF;
+        payment_principal:=op.amount;
+        payment_interest:=0;
+    ELSE
+        IF prior.operation IS NULL OR prior.operation>=op.seq THEN
+            RAISE EXCEPTION 'Match the signed advance before recording repayments made after it' USING ERRCODE='WF409'; END IF;
+        SELECT * INTO entry FROM webos_accounting.commercial_loan_installment WHERE (loan,position)=(wanted,position_value);
+        SELECT coalesce(sum(principal),0),coalesce(sum(interest),0) INTO last_principal,last_interest
+          FROM webos_accounting.commercial_loan_payment WHERE (loan,installment)=(wanted,position_value);
+        IF entry.position IS NULL OR op.amount>(entry.principal-last_principal)+(entry.interest-last_interest) THEN
+            RAISE EXCEPTION 'The repayment exceeds the principal and interest still due for this installment' USING ERRCODE='WF409'; END IF;
+        payment_interest:=least(op.amount,entry.interest-last_interest);
+        payment_principal:=op.amount-payment_interest;
+    END IF;
+    INSERT INTO webos_accounting.commercial_loan_payment
+       VALUES(wanted,op.seq,position_value,paid_day,payment_principal,payment_interest,op.transfer_fee);
+    RETURN webos_accounting.commercial_loan_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.commercial_loan_account_types(side_value text)
+RETURNS TABLE(purpose text,types text[]) LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    VALUES ('wallet',ARRAY['bank','otherCurrentAsset']),
+      ('principal',CASE WHEN side_value='lender' THEN ARRAY['otherCurrentAsset','fixedAsset','otherAsset']
+                       ELSE ARRAY['otherCurrentLiability','longTermLiability'] END),
+      ('interest',CASE WHEN side_value='lender' THEN ARRAY['income','otherIncome'] ELSE ARRAY['expense','otherExpense'] END),
+      ('fee',ARRAY['expense','otherExpense'])
+$$;
+
+CREATE FUNCTION webos_accounting.commercial_loan_check_accounts(b webos_accounting.book,side_value text,mapping_doc jsonb)
+RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT b.book IS NOT NULL AND count(DISTINCT a.id)=4
+    FROM webos_accounting.commercial_loan_account_types(side_value) c
+    JOIN webos_accounting.record a ON (a.book,a.collection,a.id)=(b.book,'accounts',mapping_doc->>c.purpose)
+    WHERE coalesce((a.fields->>'active')::boolean,true) AND a.fields->>'type'=ANY(c.types)
+$$;
+
+CREATE FUNCTION webos_accounting.commercial_loan_books(wanted uuid,side_value text,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.commercial_loan_actor('read'); l webos_accounting.commercial_loan; f webos_files.current_app_project;
+BEGIN
+    l:=webos_accounting.commercial_loan_access(wanted,who,side_value||'-manager');
+    f:=webos_accounting.tender_source(who,CASE WHEN side_value='lender' THEN l.lender ELSE l.borrower END,
+         project_id,expected,'accounting/1-json-1');
+    RETURN (SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.local_id,'name',coalesce(b.profile->>'name',b.local_id),
+        'accounts',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.id,'name',a.fields->>'name','purpose',c.purpose)
+          ORDER BY a.fields->>'name',c.purpose),'[]') FROM webos_accounting.record a
+          JOIN webos_accounting.commercial_loan_account_types(side_value) c ON a.fields->>'type'=ANY(c.types)
+          WHERE (a.book,a.collection)=(b.book,'accounts') AND coalesce((a.fields->>'active')::boolean,true)))
+        ORDER BY b.position),'[]') FROM webos_accounting.tender_books(f,'XCC') b);
+END $$;
+
+CREATE FUNCTION webos_accounting.commercial_loan_bind(wanted uuid,side_value text,project_id uuid,expected text,book_id text,mapping_doc jsonb)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.commercial_loan_actor('replace'); l webos_accounting.commercial_loan;
+    prior webos_accounting.commercial_loan_binding; f webos_files.current_app_project; b webos_accounting.book; team uuid;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    l:=webos_accounting.commercial_loan_access(wanted,who,side_value||'-manager');
+    team:=CASE WHEN side_value='lender' THEN l.lender ELSE l.borrower END;
+    SELECT * INTO prior FROM webos_accounting.commercial_loan_binding WHERE (loan,side)=(wanted,side_value);
+    IF FOUND THEN
+        IF (prior.item,prior.book,prior.mapping,(SELECT token FROM webos_exchange.revision_info WHERE revision=prior.original))
+            IS DISTINCT FROM (project_id,book_id,mapping_doc,expected) THEN
+            RAISE EXCEPTION 'Keep the original Accounting project and account mapping for this loan' USING ERRCODE='WF409'; END IF;
+        RETURN webos_accounting.commercial_loan_details(wanted);
+    END IF;
+    f:=webos_accounting.tender_source(who,team,project_id,expected,'accounting/1-json-1');
+    SELECT * INTO b FROM webos_accounting.tender_books(f,'XCC') x WHERE x.local_id=book_id;
+    IF NOT webos_accounting.commercial_loan_check_accounts(b,side_value,mapping_doc) THEN
+        RAISE EXCEPTION 'Choose four separate wallet, principal, interest and fee accounts' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_teams.bind_app_project(team,f.id,expected,'accounting/1-json-1');
+    INSERT INTO webos_accounting.commercial_loan_binding VALUES(wanted,side_value,f.id,
+       webos_exchange.reference(f.subject,f.id,f.ordinal),book_id,mapping_doc);
+    RETURN webos_accounting.commercial_loan_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.commercial_loan_post(wanted uuid,side_value text,reference_value text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.commercial_loan_actor('replace'); l webos_accounting.commercial_loan;
+    route webos_accounting.commercial_loan_binding; payment webos_accounting.commercial_loan_payment;
+    f webos_files.current_app_project; b webos_accounting.book; team uuid; manager text;
+    wallet_delta bigint; principal_delta bigint; interest_delta bigint; fee_delta bigint:=0;
+    lines jsonb:='[]'::jsonb; journal_doc jsonb; accepted bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    l:=webos_accounting.commercial_loan_access(wanted,who,side_value||'-books');
+    SELECT p.* INTO payment FROM webos_accounting.commercial_loan_payment p
+      JOIN webos_ledger.operations o ON o.seq=p.operation WHERE (p.loan,o.reference)=(wanted,reference_value);
+    SELECT * INTO route FROM webos_accounting.commercial_loan_binding WHERE (loan,side)=(wanted,side_value);
+    IF payment.operation IS NULL OR route.item IS NULL THEN
+        RAISE EXCEPTION 'Match the posted transfer and connect this organization’s Accounting project first' USING ERRCODE='WF409'; END IF;
+    IF EXISTS(SELECT FROM webos_accounting.commercial_loan_journal j
+         WHERE (j.loan,j.operation,j.side)=(wanted,payment.operation,side_value)) THEN
+        RETURN webos_accounting.commercial_loan_details(wanted);
+    END IF;
+    IF payment.installment IS NOT NULL AND NOT EXISTS(SELECT FROM webos_accounting.commercial_loan_journal j
+         JOIN webos_accounting.commercial_loan_payment p USING(loan,operation)
+         WHERE (j.loan,j.side)=(wanted,side_value) AND p.installment IS NULL) THEN
+        RAISE EXCEPTION 'Post the advance in this book before posting repayments' USING ERRCODE='WF409'; END IF;
+    team:=CASE WHEN side_value='lender' THEN l.lender ELSE l.borrower END;
+    manager:=CASE WHEN side_value='lender' THEN l.lender_signer ELSE l.borrower_signer END;
+    f:=webos_accounting.tender_source(manager,team,route.item,NULL,'accounting/1-json-1');
+    SELECT * INTO b FROM webos_accounting.tender_books(f,'XCC') x WHERE x.local_id=route.book;
+    IF NOT webos_accounting.commercial_loan_check_accounts(b,side_value,route.mapping)
+       OR coalesce(b.backup_header#>>'{settings,closeDate}','')>=payment.paid_on::text THEN
+        RAISE EXCEPTION 'Reopen the posting date or restore the signed account mapping before posting' USING ERRCODE='WF409'; END IF;
+
+    IF (side_value='lender')=(payment.installment IS NULL) THEN
+        principal_delta:=payment.principal*100;
+        interest_delta:=payment.interest*100;
+        fee_delta:=payment.fee*100;
+    ELSE
+        principal_delta:=-payment.principal*100;
+        interest_delta:=-payment.interest*100;
+    END IF;
+    wallet_delta:=-(principal_delta+interest_delta+fee_delta);
+    lines:=jsonb_build_array(webos_accounting.tender_line(route.mapping->>'wallet',wallet_delta,'Ledger '||reference_value));
+    IF principal_delta<>0 THEN
+        lines:=lines||jsonb_build_array(webos_accounting.tender_line(route.mapping->>'principal',principal_delta,'Loan principal'));
+    END IF;
+    IF interest_delta<>0 THEN
+        lines:=lines||jsonb_build_array(webos_accounting.tender_line(route.mapping->>'interest',interest_delta,'Agreed interest'));
+    END IF;
+    IF fee_delta<>0 THEN
+        lines:=lines||jsonb_build_array(webos_accounting.tender_line(route.mapping->>'fee',fee_delta,'Ledger sending fee'));
+    END IF;
+    journal_doc:=jsonb_build_object('id','loan-'||wanted||'-'||payment.operation||'-'||side_value,
+      'num','LOAN-'||wanted||'-'||payment.operation,'type','journal','date',payment.paid_on,
+      'memo',l.title||' · '||CASE WHEN payment.installment IS NULL THEN 'advance' ELSE 'installment '||payment.installment END,
+      'lines',lines);
+    INSERT INTO webos_accounting.commercial_loan_journal(loan,operation,side,journal)
+      VALUES(wanted,payment.operation,side_value,journal_doc);
+    accepted:=webos_accounting.tender_write(f,b,journal_doc,who);
+    UPDATE webos_accounting.commercial_loan_journal SET revision=accepted
+      WHERE (loan,operation,side)=(wanted,payment.operation,side_value);
+    RETURN webos_accounting.commercial_loan_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.commercial_loan_keep_journals() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    IF EXISTS(SELECT FROM webos_accounting.commercial_loan_journal j JOIN webos_accounting.commercial_loan_binding l USING(loan,side)
+       JOIN webos_accounting.commercial_loan d ON d.id=j.loan
+       WHERE (CASE WHEN j.side='lender' THEN d.lender_signer ELSE d.borrower_signer END,l.item)=(NEW.subject,NEW.id)
+         AND NOT EXISTS(SELECT FROM webos_accounting.snapshot x JOIN webos_accounting.book b USING(snapshot)
+          JOIN webos_accounting.record r ON (r.book,r.collection,r.id)=(b.book,'txns',j.journal->>'id')
+          WHERE (x.owner_subject,x.item,x.ordinal,b.local_id)=(NEW.subject,NEW.id,NEW.ordinal,l.book)
+            AND b.backup_header#>>'{settings,currency}'='XCC'
+            AND r.fields-ARRAY['attachments','createdAt','updatedAt']=j.journal-ARRAY['id','lines']
+            AND (SELECT jsonb_agg(n.fields||jsonb_build_object('accountId',n.account,'debit',n.debit,'credit',n.credit)
+                     ORDER BY n.position) FROM webos_accounting.journal_line n WHERE (n.book,n.txn)=(b.book,r.id))=j.journal->'lines')) THEN
+        RAISE EXCEPTION 'Keep the signed loan postings in their original Accounting book' USING ERRCODE='WF409'; END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER commercial_loan_keep_journals AFTER INSERT ON webos_files.revision
+FOR EACH ROW WHEN (NEW.codec='accounting/1-json-1') EXECUTE FUNCTION webos_accounting.commercial_loan_keep_journals();
+
+ALTER TABLE webos_accounting.commercial_loan ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.commercial_loan_installment ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.commercial_loan_payment ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.commercial_loan_binding ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.commercial_loan_journal ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON webos_accounting.commercial_loan,webos_accounting.commercial_loan_installment,
+    webos_accounting.commercial_loan_payment,webos_accounting.commercial_loan_binding,webos_accounting.commercial_loan_journal FROM PUBLIC;
+DO $$
+DECLARE entry regprocedure;
+BEGIN
+    FOR entry IN SELECT p.oid::regprocedure FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+       WHERE n.nspname='webos_accounting' AND starts_with(p.proname,'commercial_loan_') LOOP
+        EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC',entry);
+    END LOOP;
+END $$;
+GRANT EXECUTE ON FUNCTION webos_accounting.commercial_loan_list(),webos_accounting.commercial_loan_options(uuid,uuid,text),
+    webos_accounting.commercial_loan_details(uuid),webos_accounting.commercial_loan_offer(uuid,uuid,uuid,text,jsonb),
+    webos_accounting.commercial_loan_accept(uuid,text,text),webos_accounting.commercial_loan_pdf(uuid),
+    webos_accounting.commercial_loan_attach(uuid,integer,text),webos_accounting.commercial_loan_books(uuid,text,uuid,text),
+    webos_accounting.commercial_loan_bind(uuid,text,uuid,text,text,jsonb),webos_accounting.commercial_loan_post(uuid,text,text)
+    TO :"files_role";
+COMMIT;

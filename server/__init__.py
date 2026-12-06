@@ -142,6 +142,21 @@ CUSTODY_FIELDS = {
 }
 CUSTODY_READS = ('custody-list', 'custody-overview', 'custody-details', 'custody-books', 'custody-options',
                  'custody-pdf', 'custody-leases', 'custody-native', 'custody-originals')
+COMMERCIAL_LOAN_FIELDS = {
+    'commercial-loan-list': (),
+    'commercial-loan-options': ('team', *TENDER_SOURCE),
+    'commercial-loan-details': ('loan',),
+    'commercial-loan-offer': ('loan', 'team', *TENDER_SOURCE, 'terms'),
+    'commercial-loan-accept': ('loan', 'proof', 'bookkeeper'),
+    'commercial-loan-pdf': ('loan',),
+    'commercial-loan-attach': ('loan', 'installment', 'reference'),
+    'commercial-loan-books': ('loan', 'side', *TENDER_SOURCE),
+    'commercial-loan-bind': ('loan', 'side', *TENDER_SOURCE, 'book', 'mapping'),
+    'commercial-loan-post': ('loan', 'side', 'reference'),
+}
+COMMERCIAL_LOAN_READS = ('commercial-loan-list', 'commercial-loan-options', 'commercial-loan-details',
+                         'commercial-loan-pdf', 'commercial-loan-books')
+LOAN_MAX_CC = 90_071_992_547_409
 
 
 def identifier(value):
@@ -566,6 +581,85 @@ def custody_request(store, principal, request):
     return result
 
 
+def commercial_loan_terms(value):
+    if not isinstance(value, dict):
+        raise Denied('Review the original loan and its schedule')
+    exact(value, ('borrower', 'borrowerSigner', 'bookkeeper', 'agreement', 'document', 'digest', 'schedule'))
+    schedule = value['schedule']
+    if (not isinstance(schedule, list) or not 1 <= len(schedule) <= 60
+            or any(not isinstance(row, dict) for row in schedule)):
+        raise Denied('Enter one to sixty installments')
+    installments = []
+    for row in schedule:
+        exact(row, ('dueOn', 'principal', 'interest'))
+        installments.append({
+            'dueOn': external_fx_day(row['dueOn']).isoformat(),
+            'principal': integer(row['principal'], 1, LOAN_MAX_CC),
+            'interest': integer(row['interest'], 0, LOAN_MAX_CC),
+        })
+    return Jsonb({
+        'borrower': identifier(value['borrower']), 'borrowerSigner': tender_person(value['borrowerSigner']),
+        'bookkeeper': tender_person(value['bookkeeper']), 'agreement': tender_text(value['agreement'], 160),
+        'document': tender_text(value['document'], 160), 'digest': restricted_digest(value['digest']),
+        'schedule': installments,
+    })
+
+
+def commercial_loan_value(request, field):
+    value = request[field]
+    if field in ('loan', 'team', 'project'):
+        return UUID(identifier(value))
+    if field == 'revision':
+        return project_revision(identifier(request['project']), value)
+    if field == 'terms':
+        return commercial_loan_terms(value)
+    if field == 'proof':
+        return restricted_digest(value)
+    if field == 'bookkeeper':
+        return tender_person(value)
+    if field == 'installment':
+        return None if value is None else integer(value, 1, 60)
+    if field == 'side':
+        if value in ('lender', 'borrower'):
+            return value
+        raise Denied('Choose the lender or borrower book')
+    if field == 'mapping':
+        accounts = ('wallet', 'principal', 'interest', 'fee')
+        if not isinstance(value, dict):
+            raise Denied('Choose the loan’s Accounting accounts')
+        exact(value, accounts)
+        return Jsonb({key: tender_text(value[key], 160) for key in accounts})
+    if field == 'reference':
+        if isinstance(value, str) and re.fullmatch(r'transfer:[a-f0-9]{64}', value):
+            return value
+        raise Denied('Enter a posted Ledger transfer reference')
+    return tender_text(value, 160)
+
+
+def commercial_loan_request(store, principal, request):
+    if principal.kind != 'registered':
+        raise Denied('Sign in for commercial loans')
+    operation = request['operation']
+    fields = COMMERCIAL_LOAN_FIELDS[operation]
+    exact(request, ('resource', 'operation', *fields))
+    values = tuple(commercial_loan_value(request, field) for field in fields)
+    transaction = store.tree if operation in COMMERCIAL_LOAN_READS else store.mutation
+    command = operation.replace('-', '_')
+    placeholders = ','.join('%s' for _ in fields)
+    with transaction(principal) as db:
+        try:
+            result, = db.execute(f'SELECT webos_accounting.{command}({placeholders})', values).fetchone()
+        except psycopg.errors.InsufficientPrivilege as error:
+            raise web.HTTPForbidden(text='This loan action is unavailable to your account') from error
+        except psycopg.Error as error:
+            if error.sqlstate == 'WF409':
+                raise web.HTTPConflict(text=error.diag.message_primary) from error
+            raise
+    if operation == 'commercial-loan-post' and store.on_project_activity:
+        store.on_project_activity(principal)
+    return result
+
+
 def project_receipt(row):
     project, title, revision, digest, size = row[:5]
     return {'id': str(project), 'title': title, 'acceptedRevision': revision, 'sha256': digest, 'bytes': size}
@@ -626,6 +720,8 @@ def dispatch(store, principal, request):
         return external_fx_request(store, principal, request)
     if op in CUSTODY_FIELDS:
         return custody_request(store, principal, request)
+    if op in COMMERCIAL_LOAN_FIELDS:
+        return commercial_loan_request(store, principal, request)
     if op not in ('undo-statement', 'undo-app-statement'):
         raise Denied('Unknown Accounting operation')
     catalog = op == 'undo-app-statement'
