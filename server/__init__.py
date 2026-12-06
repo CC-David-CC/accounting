@@ -40,10 +40,15 @@ BUDGET_FIELDS = {
     'budget-posting-choices': ('target', 'line', 'commitment'),
     'budget-post': ('target', 'posting', 'line', 'commitment', 'source'),
     'budget-report': ('target', 'requestId', 'recipient'),
+    'budget-accounts-preview': ('target', 'through'),
+    'budget-accounts-publish': ('target', 'through', 'requestId', 'fingerprint'),
+    'budget-accounts-issues': ('target',),
+    'budget-accounts-send': ('target', 'statement', 'requestId', 'recipient'),
 }
-BUDGET_READS = ('budget-list', 'budget-open', 'budget-accounts', 'budget-contract-options', 'budget-posting-choices')
+BUDGET_READS = ('budget-list', 'budget-open', 'budget-accounts', 'budget-contract-options', 'budget-posting-choices',
+                'budget-accounts-preview', 'budget-accounts-issues')
 BUDGET_UUID_FIELDS = ('target', 'team', 'item', 'record', 'scope', 'line', 'grant', 'requestId',
-                      'commitment', 'contract', 'posting')
+                      'commitment', 'contract', 'posting', 'statement')
 BUDGET_TEXT_LIMITS = {'title': 120, 'contractKey': 160, 'currency': 3, 'kind': 5, 'book': 160, 'expense': 160,
                       'cash': 160, 'restriction': 160, 'resolution': 2000, 'purpose': 500, 'payee': 42,
                       'source': 180, 'recipient': 41}
@@ -214,13 +219,17 @@ def budget_value(request, field):
         return project_revision(identifier(request['item']), value)
     if field in ('amount', 'principal', 'fee'):
         return integer(value, 0 if field == 'fee' else 1, 9_007_199_254_740_991)
-    if field in ('starts', 'ends', 'due'):
+    if field in ('starts', 'ends', 'due', 'through'):
         if not isinstance(value, str) or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', value):
             raise Denied('Choose a valid fiscal date')
         try:
             return date.fromisoformat(value)
         except ValueError:
             raise Denied('Choose a valid fiscal date') from None
+    if field == 'fingerprint':
+        if isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value):
+            return value
+        raise Denied('Review the statement before publishing it')
     if field == 'eligible':
         if not isinstance(value, list) or len(value) > 100:
             raise Denied('Choose up to 100 eligible contracts')

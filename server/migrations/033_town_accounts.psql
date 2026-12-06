@@ -1,0 +1,255 @@
+BEGIN;
+
+-- Install after Invoicing's signed refunds migration. Each published edition
+-- retains its reviewed figures and the exact private sources used to derive them.
+CREATE TABLE webos_accounting.town_accounts_statement (
+    id uuid PRIMARY KEY,
+    budget uuid NOT NULL REFERENCES webos_accounting.budget_adoption,
+    signer text NOT NULL REFERENCES webos_identity.subject,
+    through date NOT NULL,
+    issued_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    fingerprint text NOT NULL,
+    figures jsonb NOT NULL,
+    evidence jsonb NOT NULL
+);
+CREATE INDEX town_accounts_by_budget ON webos_accounting.town_accounts_statement(budget,issued_at DESC,id DESC);
+CREATE INDEX town_accounts_by_date ON webos_accounting.town_accounts_statement(issued_at DESC,id DESC);
+CREATE TABLE webos_accounting.town_accounts_delivery (
+    id uuid PRIMARY KEY,
+    statement uuid NOT NULL REFERENCES webos_accounting.town_accounts_statement,
+    sender text NOT NULL REFERENCES webos_identity.subject,
+    recipient text NOT NULL REFERENCES webos_identity.subject
+);
+CREATE TABLE webos_accounting.town_accounts_delivery_part (
+    delivery uuid REFERENCES webos_accounting.town_accounts_delivery,
+    position int CHECK(position>0),
+    offer uuid NOT NULL UNIQUE REFERENCES webos_exchange.offer,
+    PRIMARY KEY(delivery,position)
+);
+ALTER TABLE webos_accounting.town_accounts_statement ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.town_accounts_delivery ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.town_accounts_delivery_part ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_accounting.town_accounts_facts(b webos_accounting.public_budget,cutoff date) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH adoption AS (
+        SELECT a.resolution,a.adopted_at,a.signer,r.token,r.digest
+        FROM webos_accounting.budget_adoption a JOIN webos_exchange.revision_info r ON r.revision=b.origin
+        WHERE a.budget=b.id AND (a.adopted_at AT TIME ZONE 'UTC')::date<=cutoff
+    ), lines AS (
+        SELECT l.* FROM webos_accounting.appropriation l WHERE l.budget=b.id
+    ), commitments AS (
+        SELECT c.id,c.line,c.purpose,c.due,c.principal,a.fee,c.requested_by,a.signer,a.authorized_at,
+               source.token AS agreement,source.digest AS agreement_digest
+        FROM webos_accounting.budget_commitment c JOIN webos_accounting.budget_authorization a ON a.commitment=c.id
+        JOIN webos_accounting.budget_contract k ON k.id=c.contract JOIN webos_exchange.revision_info source ON source.revision=k.source
+        WHERE c.budget=b.id AND (a.authorized_at AT TIME ZONE 'UTC')::date<=cutoff
+    ), postings AS (
+        SELECT p.line,p.commitment,p.principal,p.fee,p.posted_on,p.source_reference,p.journal,p.verified_by,
+               f.subject,f.id,f.ordinal,f.token,f.digest,CASE WHEN o.seq IS NOT NULL THEN webos_ledger.receipt(o) END AS receipt
+        FROM webos_accounting.budget_posting p JOIN lines l ON l.id=p.line
+        LEFT JOIN webos_exchange.revision_info f ON f.revision=p.accepted
+        LEFT JOIN webos_ledger.operations o ON o.seq=p.operation
+        WHERE p.posted_on BETWEEN b.starts AND cutoff
+    ), settled_by_commitment AS (
+        SELECT commitment,sum(principal) AS principal,sum(fee) AS fee FROM postings GROUP BY commitment
+    ), remaining_by_line AS (
+        SELECT c.line,sum(c.principal-coalesce(p.principal,0)) AS principal,sum(c.fee-coalesce(p.fee,0)) AS fee
+        FROM commitments c LEFT JOIN settled_by_commitment p ON p.commitment=c.id GROUP BY c.line
+    ), posted_by_line AS (
+        SELECT line,sum(principal) FILTER (WHERE commitment IS NULL) AS grant_received,
+               sum(principal) FILTER (WHERE commitment IS NOT NULL) AS spending,sum(fee) AS fee
+        FROM postings GROUP BY line
+    ), assessment_receipts AS (
+        SELECT a.id AS assessment,p.id AS allocation,bill.number,p.principal,received.day,bill.issued,
+               d.owner_subject,d.item,d.ordinal,j.event,webos_ledger.receipt(o) AS receipt
+        FROM webos_invoice.assessment a
+        JOIN webos_invoice.assessment_bill bill ON bill.assessment=a.id
+        JOIN webos_invoice.cc_allocation p ON (p.owner_subject,p.item,p.invoice)=(bill.collector,bill.item,bill.invoice)
+        JOIN webos_ledger.operations o ON o.seq=p.operation AND o.status='posted'
+        JOIN webos_invoice.assessment_journal j ON j.allocation=p.id
+        JOIN webos_accounting.event received ON received.event=j.event
+        JOIN webos_accounting.delivery d ON d.event=j.event
+        WHERE a.business=b.business AND received.day BETWEEN b.starts AND cutoff
+    ), assessment_refunds AS (
+        SELECT a.id AS assessment,c.id AS claim,bill.number,o.amount AS principal,o.transfer_fee AS fee,
+               (to_timestamp(o.finished_at) AT TIME ZONE 'UTC')::date AS day,r.edition,
+               journal.edition AS accounts,journal.correcting_entry,webos_ledger.receipt(o) AS receipt
+        FROM webos_invoice.assessment a JOIN webos_invoice.assessment_bill bill ON bill.assessment=a.id
+        JOIN webos_invoice.cc_allocation p ON (p.owner_subject,p.item,p.invoice)=(bill.collector,bill.item,bill.invoice)
+        JOIN webos_invoice.refund_case c ON (c.allocation,c.merchant)=(p.id,'party:'||b.business)
+        JOIN webos_invoice.refund_posting r ON r.claim=c.id AND r.edition IS NOT NULL
+        JOIN webos_ledger.operations o ON o.seq=r.operation AND o.status='posted'
+        LEFT JOIN webos_invoice.refund_book journal ON (journal.claim,journal.party)=(r.claim,'merchant')
+        WHERE a.business=b.business AND (to_timestamp(o.finished_at) AT TIME ZONE 'UTC')::date BETWEEN b.starts AND cutoff
+    ), figures AS (
+        SELECT l.currency,sum(l.ceiling) AS appropriation,0::numeric AS revenue,0::numeric AS returned,
+            coalesce(sum(p.grant_received),0) AS grants,coalesce(sum(p.spending),0) AS spending,coalesce(sum(p.fee),0) AS fees,
+            coalesce(sum(c.principal),0) AS commitments,coalesce(sum(c.fee),0) AS committed_fees,
+            coalesce(sum(coalesce(p.grant_received,0)-coalesce(p.spending,0)-coalesce(p.fee,0))
+                FILTER (WHERE l.grant_contract IS NOT NULL),0) AS restricted,
+            coalesce(sum(coalesce(c.principal,0)+coalesce(c.fee,0)) FILTER (WHERE l.grant_contract IS NOT NULL),0) AS restricted_due
+        FROM lines l LEFT JOIN remaining_by_line c ON c.line=l.id LEFT JOIN posted_by_line p ON p.line=l.id GROUP BY l.currency
+        UNION ALL
+        SELECT 'CC',0,sum(principal),0,0,0,0,0,0,0,0 FROM assessment_receipts HAVING count(*)>0
+        UNION ALL
+        SELECT 'CC',0,0,sum(principal),0,0,sum(fee),0,0,0,0 FROM assessment_refunds HAVING count(*)>0
+    ), totals AS (
+        SELECT currency,sum(appropriation)::text AS appropriation,sum(revenue)::text AS "assessmentRevenue",
+            sum(returned)::text AS "assessmentRefunds",sum(grants)::text AS "restrictedRevenue",sum(spending)::text AS spending,
+            sum(fees)::text AS "transferFees",sum(commitments)::text AS commitments,sum(committed_fees)::text AS "committedFees",
+            sum(restricted)::text AS "restrictedBalance",sum(restricted_due)::text AS "restrictedCommitted"
+        FROM figures GROUP BY currency
+    ), file_ids AS (
+        SELECT subject,item,ordinal,'accountingbook' AS extension FROM (
+            SELECT p.subject,p.id AS item,p.ordinal FROM postings p WHERE p.subject IS NOT NULL
+            UNION SELECT u.owner_subject,u.item,u.ordinal FROM assessment_receipts u
+            UNION SELECT f.owner_subject,f.item,f.ordinal FROM assessment_refunds a JOIN webos_exchange.file_revision f ON f.revision=a.accounts
+        ) journal_files
+        UNION ALL
+        SELECT f.owner_subject,f.item,f.ordinal,'invoicebook' FROM webos_exchange.file_revision f
+        WHERE f.revision IN (SELECT r.issued FROM assessment_receipts r UNION SELECT r.edition FROM assessment_refunds r)
+    )
+    SELECT jsonb_build_object(
+        'public',jsonb_build_object('town',t.name,'starts',b.starts,'through',cutoff,
+            'totals',coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY currency) FROM totals x),'[]')),
+        'evidence',jsonb_build_object('adoption',to_jsonb(a),'budget',b.id,'budgetTitle',b.title,
+            'appropriations',coalesce((SELECT jsonb_agg(to_jsonb(x)-ARRAY['book','cash_account','restriction_account','expense_account','budget']
+                ORDER BY id) FROM lines x),'[]'),
+            'commitments',coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY x.id) FROM commitments x),'[]'),
+            'postings',coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY posted_on,source_reference,line) FROM postings x),'[]'),
+            'assessmentReceipts',coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY day,allocation) FROM assessment_receipts x),'[]'),
+            'assessmentRefunds',coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY day,claim) FROM assessment_refunds x),'[]'),
+            'files',coalesce((SELECT jsonb_agg(to_jsonb(x)||jsonb_build_object('sha256',r.digest) ORDER BY x.item,x.ordinal,x.extension)
+                FROM file_ids x JOIN webos_files.revision r ON (r.subject,r.id,r.ordinal)=(x.subject,x.item,x.ordinal)),'[]')))
+    FROM adoption a JOIN webos_teams.business t ON t.id=b.business
+$$;
+
+CREATE FUNCTION webos_accounting.budget_accounts_preview(target uuid,cutoff date) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); b webos_accounting.public_budget; facts jsonb;
+BEGIN
+    b:=webos_accounting.budget_access(target,who,'treasurer');
+    IF cutoff IS NULL OR cutoff NOT BETWEEN b.starts AND least(b.ends,(statement_timestamp() AT TIME ZONE 'UTC')::date) THEN
+        RAISE EXCEPTION 'Select a reporting date within the adopted fiscal period and through today' USING ERRCODE='WB422'; END IF;
+    facts:=webos_accounting.town_accounts_facts(b,cutoff);
+    IF facts IS NULL THEN RAISE EXCEPTION 'Adopt the budget before issuing its accounts' USING ERRCODE='WB409'; END IF;
+    RETURN jsonb_build_object('figures',facts->'public','fingerprint',encode(sha256(convert_to(facts::text,'UTF8')),'hex'));
+END $$;
+
+CREATE FUNCTION webos_accounting.town_accounts_published(wanted uuid,page_after uuid) RETURNS jsonb
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE anchor webos_accounting.town_accounts_statement;
+BEGIN
+    IF wanted IS NOT NULL THEN
+        RETURN (SELECT s.figures||jsonb_build_object('id',id,'issuedAt',issued_at)
+                FROM webos_accounting.town_accounts_statement s WHERE id=wanted);
+    END IF;
+    IF page_after IS NOT NULL THEN
+        SELECT * INTO anchor FROM webos_accounting.town_accounts_statement WHERE id=page_after;
+        IF NOT FOUND THEN RETURN NULL; END IF;
+    END IF;
+    RETURN (WITH page AS (
+        SELECT s.id,s.issued_at,s.figures- 'totals' AS entry,
+               row_number() OVER (ORDER BY s.issued_at DESC,s.id DESC) AS pos
+        FROM webos_accounting.town_accounts_statement s
+        WHERE page_after IS NULL OR (s.issued_at,s.id)<(anchor.issued_at,anchor.id)
+        ORDER BY s.issued_at DESC,s.id DESC LIMIT 26
+    ) SELECT jsonb_build_object('statements',coalesce(jsonb_agg(entry||jsonb_build_object('id',id,'issuedAt',issued_at)
+               ORDER BY pos) FILTER(WHERE pos<=25),'[]'),
+             'next',CASE WHEN count(*)>25 THEN (array_agg(id ORDER BY pos))[25] END) FROM page);
+END $$;
+
+CREATE FUNCTION webos_accounting.budget_accounts_publish(target uuid,cutoff date,nonce uuid,reviewed text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('replace'); b webos_accounting.public_budget;
+    prior webos_accounting.town_accounts_statement; facts jsonb;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    b:=webos_accounting.budget_access(target,who,'treasurer');
+    SELECT * INTO prior FROM webos_accounting.town_accounts_statement WHERE id=nonce;
+    IF FOUND THEN
+        IF (prior.budget,prior.signer,prior.through,prior.fingerprint) IS DISTINCT FROM (target,who,cutoff,reviewed) THEN
+            RAISE EXCEPTION 'The statement reference is already used' USING ERRCODE='WB409'; END IF;
+        RETURN webos_accounting.town_accounts_published(nonce,NULL);
+    END IF;
+    IF cutoff IS NULL OR cutoff NOT BETWEEN b.starts AND least(b.ends,(statement_timestamp() AT TIME ZONE 'UTC')::date)
+       OR nonce IS NULL THEN RAISE EXCEPTION 'Select a reporting date within the adopted fiscal period and through today' USING ERRCODE='WB422'; END IF;
+    facts:=webos_accounting.town_accounts_facts(b,cutoff);
+    IF facts IS NULL OR reviewed IS DISTINCT FROM encode(sha256(convert_to(facts::text,'UTF8')),'hex') THEN
+        RAISE EXCEPTION 'Review the current statement before publishing it' USING ERRCODE='WB409'; END IF;
+    INSERT INTO webos_accounting.town_accounts_statement(id,budget,signer,through,fingerprint,figures,evidence)
+        VALUES(nonce,target,who,cutoff,reviewed,facts->'public',facts->'evidence');
+    RETURN webos_accounting.town_accounts_published(nonce,NULL);
+END $$;
+
+CREATE FUNCTION webos_accounting.budget_accounts_issues(target uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read');
+BEGIN
+    PERFORM webos_accounting.budget_access(target,who,'treasurer');
+    RETURN coalesce((SELECT jsonb_agg(s ORDER BY s."issuedAt" DESC,s.id DESC) FROM (
+        SELECT id,through,issued_at AS "issuedAt" FROM webos_accounting.town_accounts_statement
+        WHERE budget=target ORDER BY issued_at DESC,id DESC LIMIT 25) s),'[]');
+END $$;
+
+CREATE FUNCTION webos_accounting.budget_accounts_send(target uuid,wanted uuid,nonce uuid,recipient_id text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('replace'); b webos_accounting.public_budget; s webos_accounting.town_accounts_statement;
+    prior webos_accounting.town_accounts_delivery; part integer:=1; position integer:=1;
+    file_doc jsonb; data bytea; document_digest text; key text; envelope uuid; ref bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    b:=webos_accounting.budget_access(target,who,'treasurer');
+    IF recipient_id IS NULL OR recipient_id=who OR NOT webos_business.allowed(b.business,b.business,recipient_id,'review')
+       OR NOT EXISTS(SELECT FROM webos_identity.account a WHERE a.subject=recipient_id AND NOT a.disabled)
+       OR NOT webos_files.app_available_to('records',recipient_id) THEN
+        RAISE EXCEPTION 'Address the supporting records to a current town reviewer' USING ERRCODE='WB403'; END IF;
+    SELECT * INTO s FROM webos_accounting.town_accounts_statement WHERE (id,budget)=(wanted,target);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose an issued statement for this town' USING ERRCODE='WB404'; END IF;
+    IF nonce IS NULL THEN RAISE EXCEPTION 'Choose a delivery reference' USING ERRCODE='WB422'; END IF;
+    SELECT * INTO prior FROM webos_accounting.town_accounts_delivery WHERE id=nonce;
+    IF FOUND THEN
+        IF (prior.statement,prior.sender,prior.recipient) IS DISTINCT FROM (wanted,who,recipient_id) THEN
+            RAISE EXCEPTION 'The delivery reference is already used' USING ERRCODE='WB409'; END IF;
+    ELSE
+        data:=convert_to((s.evidence || jsonb_build_object('statement',s.figures||
+            jsonb_build_object('id',wanted,'issuedAt',s.issued_at),'signedBy',s.signer))::text,'UTF8');
+        document_digest:=encode(sha256(data),'hex');
+        key:='town-account-statement/'||wanted;
+        INSERT INTO webos_files.content(bytes) VALUES(data) ON CONFLICT DO NOTHING;
+        INSERT INTO webos_exchange.original VALUES(b.origin,key,document_digest) ON CONFLICT DO NOTHING;
+        INSERT INTO webos_accounting.town_accounts_delivery VALUES(nonce,wanted,who,recipient_id);
+        INSERT INTO webos_exchange.offer(channel,sender,recipient,request_id,origin,label)
+            VALUES('records',who,recipient_id,nonce,b.origin,'Town accounts through '||s.through) RETURNING id INTO envelope;
+        INSERT INTO webos_accounting.town_accounts_delivery_part VALUES(nonce,part,envelope);
+        INSERT INTO webos_exchange.payload(offer,pos,filename,source,original_key)
+            VALUES(envelope,position,'Town accounts evidence '||left(wanted::text,8)||'.json',b.origin,key);
+        FOR file_doc IN SELECT value FROM jsonb_array_elements(s.evidence->'files') LOOP
+            IF position=16 THEN
+                part:=part+1;
+                position:=0;
+                INSERT INTO webos_exchange.offer(channel,sender,recipient,request_id,origin,label)
+                    VALUES('records',who,recipient_id,gen_random_uuid(),b.origin,'Town accounts through '||s.through||' · Part '||part)
+                    RETURNING id INTO envelope;
+                INSERT INTO webos_accounting.town_accounts_delivery_part VALUES(nonce,part,envelope);
+            END IF;
+            position:=position+1;
+            ref:=webos_exchange.reference(file_doc->>'subject',(file_doc->>'item')::uuid,(file_doc->>'ordinal')::bigint);
+            INSERT INTO webos_exchange.payload(offer,pos,filename,source)
+                VALUES(envelope,position,'Supporting '||(file_doc->>'item')||'.'||(file_doc->>'ordinal')||'.'||(file_doc->>'extension'),ref);
+        END LOOP;
+    END IF;
+    RETURN (SELECT jsonb_agg(webos_exchange.receipt(p.offer) ORDER BY p.position)
+        FROM webos_accounting.town_accounts_delivery_part p WHERE p.delivery=nonce);
+END $$;
+
+REVOKE ALL ON FUNCTION webos_accounting.town_accounts_facts(webos_accounting.public_budget,date),
+    webos_accounting.town_accounts_published(uuid,uuid),webos_accounting.budget_accounts_preview(uuid,date),
+    webos_accounting.budget_accounts_publish(uuid,date,uuid,text),webos_accounting.budget_accounts_issues(uuid),
+    webos_accounting.budget_accounts_send(uuid,uuid,uuid,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_accounting.town_accounts_published(uuid,uuid),webos_accounting.budget_accounts_preview(uuid,date),
+    webos_accounting.budget_accounts_publish(uuid,date,uuid,text),webos_accounting.budget_accounts_issues(uuid),
+    webos_accounting.budget_accounts_send(uuid,uuid,uuid,text) TO :"files_role";
+
+COMMIT;

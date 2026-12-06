@@ -1,3 +1,5 @@
+import {townAccountsSummary} from './town-accounts-summary.mjs';
+
 function element(tag, caption) {
   const node = document.createElement(tag);
   if (caption !== undefined) node.textContent = caption;
@@ -300,13 +302,46 @@ export function installTownBudgets(studio, host) {
       }));
     }
 
+    async function townAccounts(doc) {
+      const target = {target:doc.id};
+      const issued = await send('accounts-issues', target);
+      const through = input(10, 'date');
+      through.min = doc.starts;
+      through.max = [doc.ends, new Date().toISOString().slice(0,10)].sort()[0];
+      through.value = through.max;
+      content.replaceChildren(back(doc.id), element('h3', 'Town accounts'),
+        form('Review public statement', [field('Reporting date', through)], async () => {
+          const scope = {...target, through:through.value};
+          const review = await send('accounts-preview', scope);
+          content.replaceChildren(button('Back to town accounts', () => townAccounts(doc)),
+            townAccountsSummary(document, review.figures), button('Publish statement', async () => {
+              const statement = await send('accounts-publish', {...scope, fingerprint:review.fingerprint}, 'requestId');
+              content.replaceChildren(button('Back to town accounts', () => townAccounts(doc)),
+                townAccountsSummary(document, statement));
+              return 'Statement published in Town Clerk.';
+            }));
+        }));
+      if (issued.length && doc.council.length) {
+        const statement = choices(issued.map(row => ({id:row.id,
+          name:`${row.through} · ${new Date(row.issuedAt).toLocaleString()} · ${row.id.slice(0,8)}`})));
+        const recipient = choices(doc.council);
+        content.append(form('Send supporting records', [field('Published statement', statement), field('Town reviewer', recipient)], async () => {
+          await send('accounts-send', {...target, statement:statement.value, recipient:recipient.value}, 'requestId');
+          return 'Supporting records delivered in Records.';
+        }));
+      }
+    }
+
     async function show(target) {
       const doc = await send('open', {target});
       const roles = new Set(doc.roles);
       const treasury = roles.has('treasurer');
       content.replaceChildren(button('Back to town budgets', list), element('h3', doc.title),
         element('p', `${doc.starts} to ${doc.ends}`));
-      if (doc.adoption) content.append(element('p', `Adopted by ${doc.adoption.by} · ${doc.adoption.resolution}`));
+      if (doc.adoption) {
+        content.append(element('p', `Adopted by ${doc.adoption.by} · ${doc.adoption.resolution}`));
+        if (treasury) content.append(button('Town accounts', () => townAccounts(doc)));
+      }
       else {
         content.append(element('p', 'Draft budget'));
         if (roles.has('prepare')) content.append(button('Link a Contracts agreement', () => contractProjects(doc)),
