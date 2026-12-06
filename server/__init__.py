@@ -170,6 +170,8 @@ FORECAST_FIELDS = {
     'forecast-options': ('business', 'scope'),
     'forecast-register': ('id', 'business', 'scope', 'title', 'sources'),
     'forecast-open': ('id', 'through'),
+    'forecast-plan-payment': ('id', 'payment', 'title', 'due', 'recipientType', 'recipient', 'principal'),
+    'forecast-cancel-payment': ('id', 'payment'),
 }
 LOAN_MAX_CC = 90_071_992_547_409
 
@@ -747,11 +749,24 @@ def forecast_request(store, principal, request):
     operation = request['operation']
     fields = FORECAST_FIELDS[operation]
     exact(request, ('resource', 'operation', *fields))
-    values = tuple(forecast_sources(request[field]) if field == 'sources' else
-                   tender_text(request[field], 120) if field == 'title' else
-                   external_fx_day(request[field]) if field == 'through' else
-                   UUID(identifier(request[field])) for field in fields)
-    transaction = store.mutation if operation == 'forecast-register' else store.tree
+    if operation == 'forecast-plan-payment':
+        recipient_type = request['recipientType']
+        if recipient_type not in ('account', 'organization'):
+            raise Denied('Choose an account or organization recipient')
+        recipient = (identifier(request['recipient']) if recipient_type == 'organization'
+                     else tender_text(request['recipient'], 80))
+        principal_amount = request['principal']
+        if not isinstance(principal_amount, str) or not re.fullmatch(r'[1-9][0-9]{0,13}', principal_amount):
+            raise Denied('Enter a whole CC principal')
+        values = (UUID(identifier(request['id'])), UUID(identifier(request['payment'])), tender_text(request['title'], 120),
+                  external_fx_day(request['due']), recipient_type, recipient, integer(int(principal_amount), 1, LOAN_MAX_CC))
+    else:
+        values = tuple(forecast_sources(request[field]) if field == 'sources' else
+                       tender_text(request[field], 120) if field == 'title' else
+                       external_fx_day(request[field]) if field == 'through' else
+                       UUID(identifier(request[field])) for field in fields)
+    writes = ('forecast-register', 'forecast-plan-payment', 'forecast-cancel-payment')
+    transaction = store.mutation if operation in writes else store.tree
     command = operation.replace('-', '_')
     placeholders = ','.join('%s' for _ in fields)
     with transaction(principal) as db:

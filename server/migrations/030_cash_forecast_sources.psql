@@ -96,24 +96,26 @@ LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
       AND cost.ordered>0
 $$;
 
+CREATE FUNCTION webos_accounting.forecast_paid_principal(payer text,payee text,purpose text) RETURNS numeric
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(sum(o.amount),0) FROM webos_business.transfer_signature s JOIN webos_ledger.operations o ON o.seq=s.operation
+    WHERE (o.subject,o.kind,o.status,s.purpose)=(payer,'transfer','posted',forecast_paid_principal.purpose)
+      AND webos_ledger.receipt(o)->>'recipient'=payee
+      AND NOT EXISTS(SELECT FROM webos_ledger.operations rev
+           WHERE (rev.related,rev.kind,rev.status)=(o.reference,'reversal','posted'))
+$$;
+
 CREATE FUNCTION webos_accounting.forecast_town_transfers(team uuid, scope_id uuid, deadline date)
 RETURNS TABLE(id uuid,title text,due date,principal numeric,fee bigint,payee text,purpose text)
 LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
-    SELECT c.id,l.title,c.due,c.principal-coalesce(paid.amount,0),
-           CASE WHEN c.payee='party:'||team THEN 0 ELSE webos_ledger.transfer_price() END,c.payee,c.purpose
+    SELECT c.id,c.purpose,c.due,c.principal-paid.amount,
+           CASE WHEN c.payee='party:'||team THEN 0 ELSE webos_ledger.transfer_price() END,c.payee,'Town budget '||c.id
     FROM webos_accounting.public_budget b JOIN webos_accounting.budget_commitment c ON c.budget=b.id
     JOIN webos_accounting.appropriation l ON (l.budget,l.id)=(c.budget,c.line)
     JOIN webos_accounting.budget_authorization a ON a.commitment=c.id
-    LEFT JOIN LATERAL (
-        SELECT sum(o.amount) AS amount FROM webos_business.transfer_signature s
-        JOIN webos_ledger.operations o ON o.seq=s.operation
-        WHERE (o.subject,o.kind,o.status,s.purpose)=('party:'||team,'transfer','posted',c.purpose)
-          AND webos_ledger.receipt(o)->>'recipient'=c.payee
-          AND NOT EXISTS(SELECT FROM webos_ledger.operations rev
-              WHERE (rev.related,rev.kind,rev.status)=(o.reference,'reversal','posted'))
-    ) paid ON true
+    CROSS JOIN LATERAL (SELECT webos_accounting.forecast_paid_principal('party:'||team,c.payee,'Town budget '||c.id) AS amount) paid
     WHERE b.business=team AND (scope_id=team OR l.scope=scope_id) AND l.currency='CC'
-      AND c.due<=deadline AND c.principal>coalesce(paid.amount,0)
+      AND c.due<=deadline AND c.principal>paid.amount
 $$;
 
 CREATE TABLE webos_accounting.cash_forecast (
@@ -144,9 +146,24 @@ CREATE TABLE webos_accounting.cash_forecast_contract (
     PRIMARY KEY(forecast,item,agreement),
     FOREIGN KEY(forecast,item,local_book) REFERENCES webos_accounting.cash_forecast_source ON DELETE CASCADE
 );
+CREATE TABLE webos_accounting.cash_forecast_payment (
+    id uuid PRIMARY KEY,
+    forecast uuid NOT NULL REFERENCES webos_accounting.cash_forecast,
+    payee text NOT NULL REFERENCES webos_identity.subject,
+    principal bigint NOT NULL CHECK(principal BETWEEN 1 AND 90071992547409),
+    due date NOT NULL,
+    title text NOT NULL CHECK(title=btrim(title) AND length(title) BETWEEN 1 AND 120),
+    planned_by text NOT NULL REFERENCES webos_identity.subject,
+    planned_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    canceled_by text REFERENCES webos_identity.subject,
+    canceled_at timestamptz,
+    CHECK((canceled_by IS NULL)=(canceled_at IS NULL))
+);
+CREATE INDEX cash_forecast_payments_by_profile ON webos_accounting.cash_forecast_payment(forecast,due);
 ALTER TABLE webos_accounting.cash_forecast ENABLE ROW LEVEL SECURITY;
 ALTER TABLE webos_accounting.cash_forecast_source ENABLE ROW LEVEL SECURITY;
 ALTER TABLE webos_accounting.cash_forecast_contract ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.cash_forecast_payment ENABLE ROW LEVEL SECURITY;
 
 CREATE FUNCTION webos_accounting.forecast_scope(team uuid,scope_id uuid,who text) RETURNS boolean
 LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
@@ -289,6 +306,70 @@ LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
     LEFT JOIN webos_ledger.wallets t ON t.id='trial:'||a.subject LEFT JOIN webos_ledger.renewal_reserve n ON n.subject=a.subject
 $$;
 
+CREATE FUNCTION webos_accounting.forecast_can_plan(f webos_accounting.cash_forecast,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT webos_business.owns(f.business,who) OR webos_business.allowed(f.business,f.scope,who,'bookkeep')
+           OR webos_business.allowed(f.business,f.scope,who,'pay')
+$$;
+
+CREATE FUNCTION webos_accounting.forecast_plan_payment(wanted uuid,payment_id uuid,caption text,due_on date,
+    recipient_kind text,recipient text,amount bigint) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.require_app_project('accounting/1-json-1','replace'); f webos_accounting.cash_forecast;
+    today date:=(statement_timestamp() AT TIME ZONE 'UTC')::date; payee_id text; prior webos_accounting.cash_forecast_payment;
+BEGIN
+    SELECT * INTO f FROM webos_accounting.cash_forecast WHERE id=wanted;
+    IF NOT FOUND OR NOT webos_accounting.forecast_scope(f.business,f.scope,who)
+        OR NOT webos_accounting.forecast_can_plan(f,who) THEN
+        RAISE EXCEPTION 'Forecast payment planning authority required' USING ERRCODE='42501'; END IF;
+    IF recipient_kind='organization' THEN
+        SELECT p.subject INTO payee_id FROM webos_business.workspace p WHERE p.business::text=recipient;
+    ELSIF recipient_kind='account' THEN
+        SELECT a.subject INTO payee_id FROM webos_identity.account a WHERE lower(a.username)=lower(recipient) AND NOT a.disabled;
+    END IF;
+    IF payee_id IS NULL OR payee_id='party:'||f.business THEN
+        RAISE EXCEPTION 'Choose another organization or active WebOS user as the recipient' USING ERRCODE='22023'; END IF;
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO prior FROM webos_accounting.cash_forecast_payment WHERE id=payment_id;
+    IF FOUND THEN
+        IF (prior.forecast,prior.payee,prior.principal,prior.due,prior.title,prior.planned_by) IS DISTINCT FROM
+           (wanted,payee_id,amount,due_on,caption,who) THEN
+            RAISE EXCEPTION 'This planned payment reference has different terms' USING ERRCODE='WF409'; END IF;
+    ELSE
+        IF due_on IS NULL OR due_on<today OR due_on>today+366 OR amount IS NULL OR amount NOT BETWEEN 1 AND 90071992547409 THEN
+            RAISE EXCEPTION 'Enter a positive principal and a payment date within the next year' USING ERRCODE='22023'; END IF;
+        INSERT INTO webos_accounting.cash_forecast_payment(id,forecast,payee,principal,due,title,planned_by)
+        VALUES(payment_id,wanted,payee_id,amount,due_on,caption,who);
+    END IF;
+    RETURN jsonb_build_object('id',payment_id,'purpose','Forecast payment '||payment_id);
+END $$;
+
+CREATE FUNCTION webos_accounting.forecast_cancel_payment(wanted uuid,payment_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.require_app_project('accounting/1-json-1','replace'); f webos_accounting.cash_forecast;
+BEGIN
+    SELECT * INTO f FROM webos_accounting.cash_forecast WHERE id=wanted;
+    IF NOT FOUND OR NOT webos_accounting.forecast_scope(f.business,f.scope,who)
+        OR NOT webos_accounting.forecast_can_plan(f,who) OR NOT EXISTS(SELECT FROM webos_accounting.cash_forecast_payment p
+             WHERE (p.forecast,p.id)=(wanted,payment_id)) THEN
+        RAISE EXCEPTION 'This planned payment is unavailable to your account' USING ERRCODE='42501'; END IF;
+    UPDATE webos_accounting.cash_forecast_payment SET canceled_by=who,canceled_at=statement_timestamp()
+      WHERE (forecast,id)=(wanted,payment_id) AND canceled_at IS NULL;
+    RETURN jsonb_build_object('id',payment_id,'canceled',true);
+END $$;
+
+CREATE FUNCTION webos_accounting.forecast_payment_rows(f webos_accounting.cash_forecast,deadline date)
+RETURNS TABLE(id uuid,title text,due date,principal numeric,fee bigint,payee text,purpose text,planned boolean)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT b.*,false FROM webos_accounting.forecast_town_transfers(f.business,f.scope,deadline) b
+    UNION ALL
+    SELECT p.id,p.title,p.due,p.principal-paid.amount,webos_ledger.transfer_price(),
+           p.payee,'Forecast payment '||p.id,true
+    FROM webos_accounting.cash_forecast_payment p
+    CROSS JOIN LATERAL (SELECT webos_accounting.forecast_paid_principal('party:'||f.business,p.payee,'Forecast payment '||p.id) AS amount) paid
+    WHERE p.forecast=f.id AND p.canceled_at IS NULL AND p.due<=deadline AND p.principal>paid.amount
+$$;
+
 CREATE FUNCTION webos_accounting.forecast_open(wanted uuid,deadline date) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
 DECLARE who text:=webos_files.require_app_project('accounting/1-json-1','read'); track webos_accounting.cash_forecast;
@@ -383,7 +464,7 @@ BEGIN
                     'revision',p.item::text||'.'||p.version) ORDER BY p.title),'[]') FROM purchase_orders p WHERE p.due IS NULL AND p.unreceived+p.unbilled>0)
     INTO basis,cash,rows,totals,notes;
 
-    WITH payments AS (SELECT * FROM webos_accounting.forecast_town_transfers(track.business,track.scope,deadline)),
+    WITH payments AS (SELECT * FROM webos_accounting.forecast_payment_rows(track,deadline)),
     available AS (SELECT CASE WHEN wallet_access THEN webos_accounting.forecast_wallet(payer) END AS wallet),
     plan AS (SELECT jsonb_build_object('items',coalesce(jsonb_agg(to_jsonb(p)||jsonb_build_object('principal',p.principal::text,'fee',p.fee::text,
                 'payer',payer) ORDER BY p.due,p.id),'[]'),
@@ -395,20 +476,26 @@ BEGIN
 
     RETURN labels||jsonb_build_object('id',wanted,'title',track.title,'scope',track.scope,'payer',payer,'observedDay',today,
         'observedAt',statement_timestamp(),'through',deadline,'sources',basis,'cash',cash,'items',rows,'totals',totals,
-        'wallet',wallet,'personalWallet',webos_accounting.forecast_wallet(who),'plannedTransfers',planned,'undatedOrders',notes);
+        'wallet',wallet,'personalWallet',webos_accounting.forecast_wallet(who),'plannedTransfers',planned,'undatedOrders',notes,
+        'canPlan',webos_accounting.forecast_can_plan(track,who));
 END $$;
 
 REVOKE ALL ON FUNCTION webos_accounting.forecast_day(text),
     webos_accounting.forecast_bank_rows(webos_accounting.book,date),
     webos_accounting.forecast_open_documents(webos_accounting.book,date),
     webos_accounting.forecast_issued_invoices(jsonb,date),webos_accounting.forecast_purchase_orders(jsonb),
-    webos_accounting.forecast_town_transfers(uuid,uuid,date),webos_accounting.forecast_scope(uuid,uuid,text),
+    webos_accounting.forecast_paid_principal(text,text,text),webos_accounting.forecast_town_transfers(uuid,uuid,date),
+    webos_accounting.forecast_scope(uuid,uuid,text),
     webos_accounting.forecast_usable_source(text,uuid,text,uuid,uuid),webos_accounting.forecast_agreements(webos_files.current_app_project),
     webos_accounting.forecast_list(),webos_accounting.forecast_scopes(),webos_accounting.forecast_options(uuid,uuid),
     webos_accounting.forecast_register(uuid,uuid,uuid,text,jsonb),webos_accounting.forecast_wallet(text),
+    webos_accounting.forecast_can_plan(webos_accounting.cash_forecast,text),
+    webos_accounting.forecast_plan_payment(uuid,uuid,text,date,text,text,bigint),
+    webos_accounting.forecast_cancel_payment(uuid,uuid),webos_accounting.forecast_payment_rows(webos_accounting.cash_forecast,date),
     webos_accounting.forecast_open(uuid,date) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION webos_accounting.forecast_list(),webos_accounting.forecast_scopes(),
     webos_accounting.forecast_options(uuid,uuid),webos_accounting.forecast_register(uuid,uuid,uuid,text,jsonb),
-    webos_accounting.forecast_open(uuid,date) TO webos_live_files;
+    webos_accounting.forecast_open(uuid,date),webos_accounting.forecast_plan_payment(uuid,uuid,text,date,text,text,bigint),
+    webos_accounting.forecast_cancel_payment(uuid,uuid) TO webos_live_files;
 
 COMMIT;
