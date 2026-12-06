@@ -86,7 +86,7 @@ DECLARE j text; entered date;
 BEGIN
     SELECT r.id,(r.fields->>'date')::date INTO STRICT j,entered FROM webos_accounting.record r
     WHERE (r.book,r.collection,r.fields->>'num',r.fields->>'type')=(book_id,'txns',number,'journal')
-      AND r.fields->>'deletedAt' IS NULL;
+      AND r.fields->>'deletedAt' IS NULL AND r.fields->'voided' IS DISTINCT FROM 'true'::jsonb;
     IF entered>day THEN RAISE EXCEPTION 'A matching journal is beyond the selected cutoff' USING ERRCODE='WF409'; END IF;
     RETURN jsonb_build_object('id',j,'date',entered,'number',number,'lines',(
         SELECT jsonb_object_agg(kind,net) FROM (
