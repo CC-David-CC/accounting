@@ -157,6 +157,13 @@ COMMERCIAL_LOAN_FIELDS = {
 }
 COMMERCIAL_LOAN_READS = ('commercial-loan-list', 'commercial-loan-options', 'commercial-loan-details',
                          'commercial-loan-pdf', 'commercial-loan-books')
+INTERCOMPANY_FIELDS = {
+    'intercompany-list': (),
+    'intercompany-choices': ('trade',),
+    'intercompany-open': ('report',),
+    'intercompany-publish': ('trade', 'report', 'through', 'sellerProject', 'sellerBook', 'sellerRevision',
+                             'buyerProject', 'buyerBook', 'buyerRevision'),
+}
 LOAN_MAX_CC = 90_071_992_547_409
 
 
@@ -666,6 +673,39 @@ def project_receipt(row):
     return {'id': str(project), 'title': title, 'acceptedRevision': revision, 'sha256': digest, 'bytes': size}
 
 
+def intercompany_request(store, principal, request):
+    if principal.kind != 'registered':
+        raise Denied('Sign in for intercompany reports')
+    operation = request['operation']
+    fields = INTERCOMPANY_FIELDS[operation]
+    exact(request, ('resource', 'operation', *fields))
+    if operation == 'intercompany-publish':
+        seller = identifier(request['sellerProject'])
+        buyer = identifier(request['buyerProject'])
+        values = (UUID(identifier(request['trade'])), UUID(identifier(request['report'])),
+                  external_fx_day(request['through']), UUID(seller), tender_text(request['sellerBook'], 160),
+                  project_revision(seller, request['sellerRevision']), UUID(buyer),
+                  tender_text(request['buyerBook'], 160), project_revision(buyer, request['buyerRevision']))
+        transaction = store.mutation
+    else:
+        values = tuple(UUID(identifier(request[field])) for field in fields)
+        transaction = store.tree
+    command = operation.replace('-', '_')
+    placeholders = ','.join('%s' for _ in fields)
+    with transaction(principal) as db:
+        try:
+            result, = db.execute(f'SELECT webos_accounting.{command}({placeholders})', values).fetchone()
+        except psycopg.errors.InsufficientPrivilege as error:
+            raise web.HTTPForbidden(text=error.diag.message_primary) from error
+        except psycopg.errors.InvalidParameterValue as error:
+            raise web.HTTPBadRequest(text=error.diag.message_primary) from error
+        except psycopg.Error as error:
+            if error.sqlstate == 'WF409':
+                raise web.HTTPConflict(text=error.diag.message_primary) from error
+            raise
+    return result
+
+
 def project_request(store, principal, request):
     op = request['operation']
     exact(request, ('resource', 'operation', *PROJECT_FIELDS[op]))
@@ -728,6 +768,8 @@ def dispatch(store, principal, request):
         return custody_request(store, principal, request)
     if op in COMMERCIAL_LOAN_FIELDS:
         return commercial_loan_request(store, principal, request)
+    if op in INTERCOMPANY_FIELDS:
+        return intercompany_request(store, principal, request)
     if op not in ('undo-statement', 'undo-app-statement'):
         raise Denied('Unknown Accounting operation')
     catalog = op == 'undo-app-statement'

@@ -1,0 +1,206 @@
+BEGIN;
+
+-- A published report preserves its accepted source revisions and amounts at issue.
+CREATE TABLE webos_accounting.intercompany_statement (
+    id uuid PRIMARY KEY,
+    trade uuid NOT NULL REFERENCES webos_inventory.market_trade,
+    seller_project uuid NOT NULL,
+    buyer_project uuid NOT NULL,
+    issued_by text NOT NULL REFERENCES webos_identity.subject,
+    issued_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    body jsonb NOT NULL
+);
+CREATE INDEX intercompany_statements_by_trade ON webos_accounting.intercompany_statement(trade,issued_at DESC);
+ALTER TABLE webos_accounting.intercompany_statement ENABLE ROW LEVEL SECURITY;
+
+CREATE VIEW webos_accounting.intercompany_trade AS
+SELECT t.id,t.title,t.business AS seller,a.business AS buyer,t.sku,t.unit,r.measured,r.accepted,
+       t.agreement,r.original AS receipt,r.producer_stock,r.buyer_stock,
+       i.producer,i.book AS invoice_book,i.invoice,i.number,i.issued,i.voided,
+       issued.accepted_at AS invoice_at,r.accepted*t.price AS face
+FROM webos_inventory.market_trade t JOIN webos_inventory.market_acceptance a ON a.trade=t.id
+JOIN webos_inventory.market_receipt r ON r.trade=t.id JOIN webos_inventory.market_invoice i ON i.trade=t.id
+JOIN webos_exchange.file_revision basis ON basis.revision=i.issued
+JOIN webos_files.revision issued ON (issued.subject,issued.id,issued.ordinal)=(basis.owner_subject,basis.item,basis.ordinal)
+WHERE t.business<>a.business AND t.currency='XCC' AND r.accepted>0;
+
+CREATE FUNCTION webos_accounting.intercompany_access(seller_id uuid,buyer_id uuid,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT EXISTS (SELECT FROM webos_business.ownership s JOIN webos_business.ownership b USING(owner)
+                   WHERE s.business=seller_id AND b.business=buyer_id AND s.until_at IS NULL AND b.until_at IS NULL)
+       AND ((webos_business.owns(seller_id,who) AND webos_business.owns(buyer_id,who))
+         OR (webos_business.allowed(seller_id,seller_id,who,'bookkeep')
+             AND webos_business.allowed(buyer_id,buyer_id,who,'bookkeep')))
+$$;
+
+CREATE FUNCTION webos_accounting.intercompany_books(team uuid,who text)
+RETURNS TABLE(project uuid,member_book text,revision text,ordinal bigint,snapshot_book bigint,title text,book_name text)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT f.id,b.local_id,f.id::text||'.'||f.ordinal,f.ordinal,b.book,f.title,
+           coalesce(b.profile->>'name',b.backup_header#>>'{settings,company,name}',f.title)
+    FROM webos_teams.project p JOIN webos_files.current_app_project f ON (f.subject,f.id)=(p.owner_subject,p.item)
+    CROSS JOIN LATERAL webos_accounting.tender_books(f,'XCC') b
+    WHERE (p.business,p.kind,f.codec)=(team,'accounting','accounting/1-json-1')
+      AND (webos_business.owns(team,who) OR EXISTS(SELECT FROM webos_teams.project_grant g
+           WHERE (g.business,g.project,g.subject)=(team,p.project,who)
+             AND g.command IN ('accounting.read-project','accounting.edit-project')))
+$$;
+
+CREATE FUNCTION webos_accounting.intercompany_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.require_app_project('accounting/1-json-1','read');
+BEGIN
+    RETURN jsonb_build_object('trades',coalesce((SELECT jsonb_agg(to_jsonb(t) ORDER BY t.issued_at DESC,t.id) FROM (
+        SELECT c.id,c.title,c.number,c.invoice_at AS issued_at FROM webos_accounting.intercompany_trade c
+        WHERE c.voided IS NULL AND webos_accounting.intercompany_access(c.seller,c.buyer,who)
+        ORDER BY c.invoice_at DESC,c.id LIMIT 100) t),'[]'),
+      'reports',coalesce((SELECT jsonb_agg(to_jsonb(r) ORDER BY r.issued_at DESC,r.id) FROM (
+        SELECT s.id,c.title,c.number,s.issued_at,s.body->>'through' AS through FROM webos_accounting.intercompany_statement s
+        JOIN webos_accounting.intercompany_trade c ON c.id=s.trade
+        WHERE webos_accounting.intercompany_access(c.seller,c.buyer,who)
+          AND EXISTS(SELECT FROM webos_accounting.intercompany_books(c.seller,who) b WHERE b.project=s.seller_project)
+          AND EXISTS(SELECT FROM webos_accounting.intercompany_books(c.buyer,who) b WHERE b.project=s.buyer_project)
+        ORDER BY s.issued_at DESC,s.id LIMIT 100) r),'[]'));
+END $$;
+
+CREATE FUNCTION webos_accounting.intercompany_choices(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.require_app_project('accounting/1-json-1','read'); c webos_accounting.intercompany_trade;
+BEGIN
+    SELECT * INTO c FROM webos_accounting.intercompany_trade WHERE id=wanted AND voided IS NULL;
+    IF NOT coalesce(webos_accounting.intercompany_access(c.seller,c.buyer,who),false) THEN
+        RAISE EXCEPTION 'This intercompany trade is unavailable to your account' USING ERRCODE='42501'; END IF;
+    RETURN jsonb_build_object('id',c.id,'title',c.title,'number',c.number,
+      'seller',webos_business.wallet_name('party:'||c.seller), 'buyer',webos_business.wallet_name('party:'||c.buyer),
+      'sellerBooks',(SELECT coalesce(jsonb_agg(to_jsonb(b)-ARRAY['ordinal','snapshot_book'] ORDER BY b.title,b.member_book),'[]')
+                    FROM webos_accounting.intercompany_books(c.seller,who) b),
+      'buyerBooks',(SELECT coalesce(jsonb_agg(to_jsonb(b)-ARRAY['ordinal','snapshot_book'] ORDER BY b.title,b.member_book),'[]')
+                   FROM webos_accounting.intercompany_books(c.buyer,who) b));
+END $$;
+
+-- The original invoice number identifies the paired invoice journals. The exact
+-- Ledger reference is the number of each settlement journal in the two books.
+CREATE FUNCTION webos_accounting.intercompany_journal(book_id bigint,number text,day date) RETURNS jsonb
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE j text; entered date;
+BEGIN
+    SELECT r.id,(r.fields->>'date')::date INTO STRICT j,entered FROM webos_accounting.record r
+    WHERE (r.book,r.collection,r.fields->>'num',r.fields->>'type')=(book_id,'txns',number,'journal')
+      AND r.fields->>'deletedAt' IS NULL;
+    IF entered>day THEN RAISE EXCEPTION 'A matching journal is beyond the selected cutoff' USING ERRCODE='WF409'; END IF;
+    RETURN jsonb_build_object('id',j,'date',entered,'number',number,'lines',(
+        SELECT jsonb_object_agg(kind,net) FROM (
+          SELECT a.fields->>'type' AS kind,sum(coalesce(l.debit,0)-coalesce(l.credit,0)) AS net
+          FROM webos_accounting.journal_line l JOIN webos_accounting.record a
+            ON (a.book,a.collection,a.id)=(l.book,'accounts',l.account)
+          WHERE (l.book,l.txn)=(book_id,j) GROUP BY 1 HAVING sum(coalesce(l.debit,0)-coalesce(l.credit,0))<>0
+        ) z));
+EXCEPTION WHEN no_data_found OR too_many_rows THEN
+    RAISE EXCEPTION 'Both books need exactly one journal with number %',number USING ERRCODE='WF409';
+END $$;
+
+CREATE FUNCTION webos_accounting.intercompany_open(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.require_app_project('accounting/1-json-1','read');
+    r webos_accounting.intercompany_statement; c webos_accounting.intercompany_trade;
+BEGIN
+    SELECT * INTO r FROM webos_accounting.intercompany_statement WHERE id=wanted;
+    SELECT * INTO c FROM webos_accounting.intercompany_trade WHERE id=r.trade;
+    IF NOT coalesce(webos_accounting.intercompany_access(c.seller,c.buyer,who),false)
+       OR NOT EXISTS(SELECT FROM webos_accounting.intercompany_books(c.seller,who) b WHERE b.project=r.seller_project)
+       OR NOT EXISTS(SELECT FROM webos_accounting.intercompany_books(c.buyer,who) b WHERE b.project=r.buyer_project) THEN
+        RAISE EXCEPTION 'This intercompany report is unavailable to your account' USING ERRCODE='42501'; END IF;
+    RETURN (r.body-'request')||jsonb_build_object('id',r.id,'issuedAt',r.issued_at);
+END $$;
+
+CREATE FUNCTION webos_accounting.intercompany_publish(wanted uuid,report_id uuid,through_day date,
+    seller_project_id uuid,seller_book_id text,seller_edition text,
+    buyer_project_id uuid,buyer_book_id text,buyer_edition text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.require_app_project('accounting/1-json-1','replace'); c webos_accounting.intercompany_trade;
+    seller_source record; buyer_source record; payment record; sender_journal jsonb; recipient_journal jsonb;
+    seller_journal jsonb; buyer_journal jsonb; paid bigint:=0; fee numeric:=0; result jsonb;
+    settlements jsonb:='[]'; prior webos_accounting.intercompany_statement;
+    request jsonb:=jsonb_build_array(wanted,through_day,seller_project_id,seller_book_id,seller_edition,
+        buyer_project_id,buyer_book_id,buyer_edition);
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO prior FROM webos_accounting.intercompany_statement WHERE id=report_id;
+    IF FOUND THEN
+        IF prior.issued_by<>who OR prior.body->'request' IS DISTINCT FROM request THEN
+            RAISE EXCEPTION 'This report reference has different source books or cutoff' USING ERRCODE='WF409'; END IF;
+        RETURN webos_accounting.intercompany_open(report_id);
+    END IF;
+    SELECT * INTO c FROM webos_accounting.intercompany_trade WHERE id=wanted AND voided IS NULL;
+    IF NOT coalesce(webos_accounting.intercompany_access(c.seller,c.buyer,who),false) THEN
+        RAISE EXCEPTION 'This intercompany trade is unavailable to your account' USING ERRCODE='42501'; END IF;
+    IF through_day IS NULL OR through_day<(c.invoice_at AT TIME ZONE 'UTC')::date
+       OR through_day>(statement_timestamp() AT TIME ZONE 'UTC')::date THEN
+        RAISE EXCEPTION 'Choose a UTC date from the invoice issue date through today' USING ERRCODE='22023'; END IF;
+    SELECT * INTO seller_source FROM webos_accounting.intercompany_books(c.seller,who) b
+      WHERE (b.project,b.member_book,b.revision)=(seller_project_id,seller_book_id,seller_edition);
+    SELECT * INTO buyer_source FROM webos_accounting.intercompany_books(c.buyer,who) b
+      WHERE (b.project,b.member_book,b.revision)=(buyer_project_id,buyer_book_id,buyer_edition);
+    IF seller_source.project IS NULL OR buyer_source.project IS NULL THEN
+        RAISE EXCEPTION 'Select the current shared Accounting books for these two firms' USING ERRCODE='WF409'; END IF;
+    seller_journal:=webos_accounting.intercompany_journal(seller_source.snapshot_book,c.number,through_day);
+    buyer_journal:=webos_accounting.intercompany_journal(buyer_source.snapshot_book,c.number,through_day);
+    IF (seller_journal#>>'{lines,ar}')::numeric IS DISTINCT FROM c.face::numeric
+       OR seller_journal#>'{lines,ap}' IS NOT NULL
+       OR (buyer_journal#>>'{lines,ap}')::numeric IS DISTINCT FROM -c.face::numeric
+       OR buyer_journal#>'{lines,ar}' IS NOT NULL THEN
+        RAISE EXCEPTION 'The two reciprocal journals must match the issued invoice amount' USING ERRCODE='WF409'; END IF;
+
+    FOR payment IN
+      SELECT a.principal,a.face_minor,a.day,o.reference,o.transfer_fee,o.amount,webos_ledger.receipt(o) AS receipt
+      FROM webos_invoice.cc_allocation a JOIN webos_ledger.operations o ON o.seq=a.operation
+      WHERE (a.owner_subject,a.item,a.invoice)=(c.producer,c.invoice_book,c.invoice) AND a.day<=through_day
+      ORDER BY o.finished_at,o.seq
+    LOOP
+        IF (payment.receipt->>'sender',payment.receipt->>'recipient',payment.receipt->>'purpose') IS DISTINCT FROM
+              ('party:'||c.buyer,'party:'||c.seller,webos_inventory.market_reference(c.id))
+           OR payment.principal<>payment.amount OR payment.face_minor::numeric<>payment.principal::numeric*100
+           OR EXISTS(SELECT FROM webos_ledger.operations o WHERE (o.related,o.kind,o.status)=(payment.reference,'reversal','posted')
+                AND (to_timestamp(o.finished_at) AT TIME ZONE 'UTC')::date<=through_day) THEN
+            RAISE EXCEPTION 'Use an unreversed company-to-company payment addressed to this trade' USING ERRCODE='WF409'; END IF;
+        sender_journal:=webos_accounting.intercompany_journal(buyer_source.snapshot_book,payment.reference,through_day);
+        recipient_journal:=webos_accounting.intercompany_journal(seller_source.snapshot_book,payment.reference,through_day);
+        IF recipient_journal->'lines' IS DISTINCT FROM jsonb_build_object('ar',-payment.face_minor,'bank',payment.face_minor)
+           OR sender_journal->'lines' IS DISTINCT FROM (jsonb_build_object('ap',payment.face_minor,
+             'bank',-payment.face_minor::numeric-100::numeric*payment.transfer_fee)
+             || CASE WHEN payment.transfer_fee=0 THEN '{}'::jsonb ELSE jsonb_build_object('expense',100::numeric*payment.transfer_fee) END)
+           OR ((sender_journal->>'date')::date,(recipient_journal->>'date')::date) IS DISTINCT FROM (payment.day,payment.day) THEN
+            RAISE EXCEPTION 'Post principal and the separate Treasury fee to both original books' USING ERRCODE='WF409'; END IF;
+        paid:=paid+payment.face_minor;
+        fee:=fee+payment.transfer_fee;
+        settlements:=settlements||jsonb_build_array(jsonb_build_object('receipt',payment.receipt,
+            'sellerJournal',recipient_journal,'buyerJournal',sender_journal));
+    END LOOP;
+    IF paid>c.face THEN RAISE EXCEPTION 'The matched settlements exceed the invoice' USING ERRCODE='WF409'; END IF;
+
+    result:=jsonb_build_object('request',request,'trade',c.id,'title',c.title,'through',through_day,'invoice',c.number,
+        'seller',webos_business.wallet_name('party:'||c.seller),'buyer',webos_business.wallet_name('party:'||c.buyer),
+        'sellerBook',to_jsonb(seller_source)-ARRAY['ordinal','snapshot_book'],
+        'buyerBook',to_jsonb(buyer_source)-ARRAY['ordinal','snapshot_book'],
+        'sellerJournal',seller_journal,'buyerJournal',buyer_journal,'settlements',settlements,
+        'sku',c.sku,'stockUnit',c.unit,'acceptedPacks',c.accepted,'acceptedQuantity',trim_scale(c.measured/1000.0),
+        'sources',(SELECT jsonb_object_agg(s.name,r.token) FROM (VALUES ('agreement',c.agreement),('invoice',c.issued),
+          ('inspection',c.receipt),('sellerStock',c.producer_stock),('buyerStock',c.buyer_stock)) s(name,revision)
+          JOIN webos_exchange.revision_info r USING(revision)),
+        'minorUnits',jsonb_build_object('invoice',c.face::text,'paid',paid::text,'receivable',(c.face-paid)::text,
+          'payable',(c.face-paid)::text,'eliminateReceivable',(-(c.face-paid))::text,'eliminatePayable',(c.face-paid)::text,
+          'groupReceivable','0','groupPayable','0','treasuryFee',(fee*100)::text));
+    INSERT INTO webos_accounting.intercompany_statement(id,trade,seller_project,buyer_project,issued_by,body)
+      VALUES(report_id,c.id,seller_project_id,buyer_project_id,who,result);
+    RETURN webos_accounting.intercompany_open(report_id);
+END $$;
+
+REVOKE ALL ON FUNCTION webos_accounting.intercompany_access(uuid,uuid,text),webos_accounting.intercompany_books(uuid,text),
+    webos_accounting.intercompany_journal(bigint,text,date),webos_accounting.intercompany_list(),
+    webos_accounting.intercompany_choices(uuid),webos_accounting.intercompany_open(uuid),
+    webos_accounting.intercompany_publish(uuid,uuid,date,uuid,text,text,uuid,text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_accounting.intercompany_list(),webos_accounting.intercompany_choices(uuid),
+    webos_accounting.intercompany_open(uuid),webos_accounting.intercompany_publish(uuid,uuid,date,uuid,text,text,uuid,text,text)
+TO webos_live_files;
+
+COMMIT;
