@@ -1,0 +1,449 @@
+BEGIN;
+
+CREATE TABLE webos_accounting.external_fx_case (
+    id uuid PRIMARY KEY,
+    business uuid NOT NULL REFERENCES webos_teams.business,
+    manager text NOT NULL REFERENCES webos_identity.subject,
+    processor text NOT NULL REFERENCES webos_identity.subject,
+    bookkeeper text NOT NULL REFERENCES webos_identity.subject,
+    title text NOT NULL,
+    CHECK(manager<>processor AND bookkeeper<>processor)
+);
+CREATE TABLE webos_accounting.external_fx_receipt (
+    exchange uuid PRIMARY KEY REFERENCES webos_accounting.external_fx_case,
+    external_ref text NOT NULL,
+    processor text NOT NULL REFERENCES webos_identity.subject,
+    source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    original_key text NOT NULL,
+    digest text NOT NULL UNIQUE REFERENCES webos_files.content,
+    filename text NOT NULL,
+    executed_on date NOT NULL,
+    sent_currency text NOT NULL CHECK(sent_currency~'^[A-Z]{3}$' AND sent_currency<>'XCC'),
+    received_currency text NOT NULL CHECK(received_currency~'^[A-Z]{3}$' AND received_currency<>'XCC'),
+    sent_minor bigint NOT NULL CHECK(sent_minor>0),
+    received_minor bigint NOT NULL CHECK(received_minor>0),
+    sent_fee_minor bigint NOT NULL CHECK(sent_fee_minor>=0),
+    received_fee_minor bigint NOT NULL CHECK(received_fee_minor>=0),
+    proof text NOT NULL,
+    request jsonb NOT NULL,
+    UNIQUE(processor,external_ref),
+    CHECK(sent_currency<>received_currency)
+);
+CREATE TABLE webos_accounting.external_fx_binding (
+    exchange uuid REFERENCES webos_accounting.external_fx_case,
+    side text CHECK(side IN ('sent','received')),
+    item uuid NOT NULL,
+    original bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    book text NOT NULL,
+    mapping jsonb NOT NULL,
+    PRIMARY KEY(exchange,side)
+);
+CREATE TABLE webos_accounting.external_fx_journal (
+    exchange uuid,
+    side text,
+    journal jsonb NOT NULL,
+    revision bigint REFERENCES webos_exchange.file_revision,
+    PRIMARY KEY(exchange,side),
+    FOREIGN KEY(exchange,side) REFERENCES webos_accounting.external_fx_binding
+);
+CREATE TABLE webos_accounting.external_fx_posting (
+    exchange uuid PRIMARY KEY REFERENCES webos_accounting.external_fx_case,
+    signed_by text NOT NULL REFERENCES webos_identity.subject,
+    proof text NOT NULL
+);
+CREATE TABLE webos_accounting.external_fx_rate (
+    id uuid PRIMARY KEY,
+    exchange uuid NOT NULL REFERENCES webos_accounting.external_fx_case,
+    observed_on date NOT NULL,
+    counter_per_base numeric(18,8) NOT NULL CHECK(counter_per_base>0),
+    basis text NOT NULL,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_accounting.external_fx_report (
+    request uuid PRIMARY KEY,
+    rate uuid NOT NULL UNIQUE REFERENCES webos_accounting.external_fx_rate,
+    origin bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    digest text NOT NULL REFERENCES webos_files.content,
+    name text NOT NULL,
+    offer uuid UNIQUE REFERENCES webos_exchange.offer
+);
+
+CREATE FUNCTION webos_accounting.external_fx_actor(op text) RETURNS text
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for(op);
+BEGIN
+    IF NOT EXISTS(SELECT FROM unnest(ARRAY['accounting','records']) app
+        WHERE webos_files.app_available_to(app,who)) THEN
+        RAISE EXCEPTION 'Sign in for outside currency exchange' USING ERRCODE='42501'; END IF;
+    RETURN who;
+END $$;
+
+CREATE FUNCTION webos_accounting.external_fx_role(c webos_accounting.external_fx_case,who text) RETURNS text
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT CASE
+      WHEN c.manager=who AND webos_accounting.tender_buyer(c.business,who) THEN 'owner'
+      WHEN c.processor=who AND webos_accounting.tender_supplier(c.business,who) THEN 'processor'
+      WHEN c.bookkeeper=who AND webos_business.allowed(c.business,c.business,who,'bookkeep') THEN 'bookkeeper'
+    END
+$$;
+
+CREATE FUNCTION webos_accounting.external_fx_access(wanted uuid,who text,duty text DEFAULT NULL)
+RETURNS webos_accounting.external_fx_case LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE c webos_accounting.external_fx_case; access_role text;
+BEGIN
+    SELECT * INTO c FROM webos_accounting.external_fx_case WHERE id=wanted;
+    access_role:=webos_accounting.external_fx_role(c,who);
+    IF access_role IS NULL OR (duty IS NOT NULL AND duty<>access_role) THEN
+        RAISE EXCEPTION 'This outside exchange is unavailable to your account' USING ERRCODE='42501'; END IF;
+    RETURN c;
+END $$;
+
+CREATE FUNCTION webos_accounting.external_fx_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.external_fx_actor('read');
+BEGIN
+    RETURN jsonb_build_object('cases',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',c.id,'title',c.title)
+            ORDER BY c.title,c.id),'[]') FROM webos_accounting.external_fx_case c
+        WHERE webos_accounting.external_fx_role(c,who) IS NOT NULL),
+        'businesses',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.id,'name',b.name) ORDER BY b.name,b.id),'[]')
+        FROM webos_teams.business b WHERE webos_accounting.tender_buyer(b.id,who)));
+END $$;
+
+CREATE FUNCTION webos_accounting.external_fx_people(team uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.external_fx_actor('read');
+BEGIN
+    IF NOT webos_accounting.tender_buyer(team,who) THEN
+        RAISE EXCEPTION 'Choose the organization you manage' USING ERRCODE='42501'; END IF;
+    RETURN jsonb_build_object('processors',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username)
+              ORDER BY a.username),'[]') FROM webos_identity.account a
+        WHERE a.subject<>who AND NOT a.disabled AND webos_accounting.tender_supplier(team,a.subject)
+           AND webos_files.app_available_to('records',a.subject)),
+        'bookkeepers',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username),'[]')
+            FROM webos_identity.account a WHERE NOT a.disabled AND
+               (a.subject=who OR webos_business.allowed(team,team,a.subject,'bookkeep')) AND
+               webos_files.app_available_to('accounting',a.subject)));
+END $$;
+
+CREATE FUNCTION webos_accounting.external_fx_details(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.external_fx_actor('read'); c webos_accounting.external_fx_case; r webos_accounting.external_fx_receipt;
+    duty text;
+BEGIN
+    c:=webos_accounting.external_fx_access(wanted,who);
+    duty:=webos_accounting.external_fx_role(c,who);
+    SELECT * INTO r FROM webos_accounting.external_fx_receipt WHERE exchange=wanted;
+    RETURN jsonb_build_object('id',c.id,'title',c.title,'role',duty,'canPost',who=c.bookkeeper,
+        'processor',(SELECT username FROM webos_identity.account WHERE subject=c.processor),
+        'bookkeeper',(SELECT username FROM webos_identity.account WHERE subject=c.bookkeeper),
+        'receipt',CASE WHEN r.exchange IS NOT NULL THEN jsonb_build_object('reference',r.external_ref,'date',r.executed_on,
+          'sentCurrency',r.sent_currency,'receivedCurrency',r.received_currency,'sentMinor',r.sent_minor::text,
+          'receivedMinor',r.received_minor::text,'sentFeeMinor',r.sent_fee_minor::text,'receivedFeeMinor',r.received_fee_minor::text,
+          'executionRate',round((r.received_minor+r.received_fee_minor)::numeric/r.sent_minor,8)::text,
+          'digest',r.digest,'proof',r.proof,'revision',(SELECT token FROM webos_exchange.revision_info WHERE revision=r.source)) END,
+        'links',coalesce((SELECT jsonb_object_agg(l.side,l.item) FROM webos_accounting.external_fx_binding l
+            WHERE l.exchange=wanted AND duty<>'processor'),'{}'),
+        'posted',EXISTS(SELECT FROM webos_accounting.external_fx_posting p WHERE p.exchange=wanted),
+        'journals',coalesce((SELECT jsonb_object_agg(j.side,i.token) FROM webos_accounting.external_fx_journal j
+          JOIN webos_exchange.revision_info i ON i.revision=j.revision WHERE j.exchange=wanted AND duty<>'processor'),'{}'),
+        'rates',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',s.id,'date',s.observed_on,'quote',s.counter_per_base::text,
+          'basis',s.basis,'translatedMinor',round(r.received_minor/s.counter_per_base)::text,
+          'report',CASE WHEN p.rate IS NOT NULL THEN jsonb_build_object('name',p.name,'digest',p.digest,
+            'delivery',CASE WHEN p.offer IS NOT NULL THEN webos_exchange.receipt(p.offer) END) END)
+          ORDER BY s.observed_on,s.signed_at,s.id),'[]') FROM webos_accounting.external_fx_rate s
+          LEFT JOIN webos_accounting.external_fx_report p ON p.rate=s.id WHERE s.exchange=wanted AND duty<>'processor'));
+END $$;
+
+CREATE FUNCTION webos_accounting.external_fx_start(wanted uuid,team uuid,title_value text,processor_value text,bookkeeper_value text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.external_fx_actor('replace'); prior webos_accounting.external_fx_case;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF NOT webos_accounting.tender_buyer(team,who) OR processor_value IN (who,bookkeeper_value)
+       OR NOT webos_accounting.tender_supplier(team,processor_value)
+       OR NOT webos_files.app_available_to('records',processor_value)
+       OR (bookkeeper_value<>who AND NOT webos_business.allowed(team,team,bookkeeper_value,'bookkeep'))
+       OR NOT webos_files.app_available_to('accounting',bookkeeper_value) THEN
+        RAISE EXCEPTION 'Choose an authorized bookkeeper and a separate outside exchange provider' USING ERRCODE='42501'; END IF;
+    SELECT * INTO prior FROM webos_accounting.external_fx_case WHERE id=wanted;
+    IF FOUND THEN
+        IF (prior.manager,prior.business,prior.title,prior.processor,prior.bookkeeper)
+            IS DISTINCT FROM (who,team,title_value,processor_value,bookkeeper_value) THEN
+            RAISE EXCEPTION 'Keep the original exchange parties and title' USING ERRCODE='WF409'; END IF;
+    ELSE
+        INSERT INTO webos_accounting.external_fx_case VALUES(wanted,team,who,processor_value,bookkeeper_value,title_value);
+    END IF;
+    RETURN webos_accounting.external_fx_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.external_fx_originals(wanted uuid,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.external_fx_actor('read'); f webos_files.current_app_project;
+BEGIN
+    PERFORM webos_accounting.external_fx_access(wanted,who,'processor');
+    f:=webos_accounting.tender_source(who,NULL,project_id,expected,'records/1-json-1');
+    RETURN (SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.name,x.key),'[]') FROM webos_accounting.tender_originals(f) x);
+END $$;
+
+CREATE FUNCTION webos_accounting.external_fx_submit(wanted uuid,project_id uuid,expected text,source_key text,sha_value text,facts jsonb)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.external_fx_actor('replace'); f webos_files.current_app_project;
+    r webos_accounting.external_fx_receipt; src record; original bigint;
+    executed date:=(facts->>'date')::date; ref_value text:=facts->>'reference';
+    request_doc jsonb:=jsonb_build_array(project_id,expected,source_key,sha_value,facts);
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    PERFORM webos_accounting.external_fx_access(wanted,who,'processor');
+    SELECT * INTO r FROM webos_accounting.external_fx_receipt WHERE exchange=wanted;
+    IF FOUND THEN
+        IF r.request IS DISTINCT FROM request_doc THEN RAISE EXCEPTION 'Keep the original executed amounts and receipt' USING ERRCODE='WF409'; END IF;
+        RETURN webos_accounting.external_fx_details(wanted);
+    END IF;
+    f:=webos_accounting.tender_source(who,NULL,project_id,expected,'records/1-json-1');
+    SELECT * INTO src FROM webos_accounting.tender_originals(f) x WHERE (x.key,x.digest)=(source_key,sha_value);
+    IF NOT FOUND OR executed>(now() AT TIME ZONE 'UTC')::date
+       OR (facts->>'sentCurrency')=(facts->>'receivedCurrency')
+       OR EXISTS(SELECT FROM webos_accounting.external_fx_receipt x WHERE x.digest=sha_value OR (x.processor,x.external_ref)=(who,ref_value)) THEN
+        RAISE EXCEPTION 'Choose a new original receipt and the two executed currency amounts' USING ERRCODE='WF409'; END IF;
+    original:=webos_exchange.reference(f.subject,f.id,f.ordinal);
+    INSERT INTO webos_accounting.external_fx_receipt VALUES(wanted,ref_value,who,original,source_key,sha_value,src.name,executed,
+       facts->>'sentCurrency',facts->>'receivedCurrency',(facts->>'sentMinor')::bigint,(facts->>'receivedMinor')::bigint,
+       (facts->>'sentFeeMinor')::bigint,(facts->>'receivedFeeMinor')::bigint,
+       encode(sha256(convert_to(jsonb_build_array(wanted,who,original,request_doc)::text,'UTF8')),'hex'),request_doc);
+    RETURN webos_accounting.external_fx_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.external_fx_download(wanted uuid,rate_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE c webos_accounting.external_fx_case; who text:=webos_accounting.external_fx_actor('read'); key text; filename text;
+BEGIN
+    c:=webos_accounting.external_fx_access(wanted,who);
+    IF rate_id IS NULL THEN
+        SELECT r.digest,r.filename INTO key,filename FROM webos_accounting.external_fx_receipt r WHERE r.exchange=wanted;
+    ELSIF webos_accounting.external_fx_role(c,who) IN ('owner','bookkeeper') THEN
+        SELECT r.digest,r.name INTO key,filename FROM webos_accounting.external_fx_report r
+            JOIN webos_accounting.external_fx_rate s ON s.id=r.rate WHERE (s.exchange,s.id)=(wanted,rate_id);
+    ELSE
+        RAISE EXCEPTION 'This translated report is unavailable to your account' USING ERRCODE='42501';
+    END IF;
+    IF key IS NULL THEN RAISE EXCEPTION 'Choose original evidence or a published report' USING ERRCODE='WF409'; END IF;
+    RETURN (SELECT jsonb_build_object('name',filename,'sha256',x.digest,'data',encode(x.bytes,'base64'))
+        FROM webos_files.content x WHERE x.digest=key);
+END $$;
+
+CREATE FUNCTION webos_accounting.external_fx_mapping(b webos_accounting.book,mapping jsonb,fee bigint) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH roles(key,types) AS (VALUES ('bank',ARRAY['bank']),('clearing',ARRAY['otherCurrentAsset','otherCurrentLiability','equity']),
+        ('fee',ARRAY['expense','otherExpense']))
+    SELECT count(*)=CASE WHEN fee>0 THEN 3 ELSE 2 END AND count(DISTINCT r.id)=count(*)
+    FROM roles p JOIN webos_accounting.record r ON (r.book,r.collection,r.id)=(b.book,'accounts',mapping->>p.key)
+    WHERE r.fields->>'type'=ANY(p.types) AND coalesce((r.fields->>'active')::boolean,true)
+      AND (p.key<>'fee' OR fee>0)
+$$;
+
+CREATE FUNCTION webos_accounting.external_fx_books(wanted uuid,side_value text,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.external_fx_actor('read'); c webos_accounting.external_fx_case;
+    f webos_files.current_app_project; denomination text;
+BEGIN
+    c:=webos_accounting.external_fx_access(wanted,who,'owner');
+    SELECT CASE side_value WHEN 'sent' THEN sent_currency ELSE received_currency END INTO denomination
+        FROM webos_accounting.external_fx_receipt WHERE exchange=wanted;
+    IF denomination IS NULL THEN RAISE EXCEPTION 'Wait for the original executed exchange receipt' USING ERRCODE='WF409'; END IF;
+    f:=webos_accounting.tender_source(who,c.business,project_id,expected,'accounting/1-json-1');
+    RETURN (SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.local_id,'name',coalesce(b.profile->>'name',b.local_id),
+        'accounts',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',r.id,'name',r.fields->>'name','type',r.fields->>'type')
+            ORDER BY r.fields->>'name',r.id),'[]') FROM webos_accounting.record r
+            WHERE (r.book,r.collection)=(b.book,'accounts') AND coalesce((r.fields->>'active')::boolean,true)))
+        ORDER BY b.position),'[]') FROM webos_accounting.tender_books(f,denomination) b);
+END $$;
+
+CREATE FUNCTION webos_accounting.external_fx_bind(wanted uuid,side_value text,project_id uuid,expected text,book_id text,mapping jsonb)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.external_fx_actor('replace'); c webos_accounting.external_fx_case;
+    f webos_files.current_app_project; prior webos_accounting.external_fx_binding; b webos_accounting.book; denomination text; fee bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    c:=webos_accounting.external_fx_access(wanted,who,'owner');
+    SELECT CASE side_value WHEN 'sent' THEN sent_currency ELSE received_currency END,
+           CASE side_value WHEN 'sent' THEN sent_fee_minor ELSE received_fee_minor END INTO denomination,fee
+        FROM webos_accounting.external_fx_receipt WHERE exchange=wanted;
+    IF denomination IS NULL THEN RAISE EXCEPTION 'Wait for the original executed exchange receipt' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO prior FROM webos_accounting.external_fx_binding l WHERE (l.exchange,l.side)=(wanted,side_value);
+    IF FOUND THEN
+        IF (prior.item,prior.book,prior.mapping,(SELECT token FROM webos_exchange.revision_info WHERE revision=prior.original))
+            IS DISTINCT FROM (project_id,book_id,mapping,expected) THEN
+            RAISE EXCEPTION 'Keep the signed exchange account mapping' USING ERRCODE='WF409'; END IF;
+        RETURN webos_accounting.external_fx_details(wanted);
+    END IF;
+    f:=webos_accounting.tender_source(who,c.business,project_id,expected,'accounting/1-json-1');
+    SELECT * INTO b FROM webos_accounting.tender_books(f,denomination) x WHERE x.local_id=book_id;
+    IF NOT webos_accounting.external_fx_mapping(b,mapping,fee) THEN
+        RAISE EXCEPTION 'Choose distinct bank, clearing and fee accounts in the receipt currency' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_accounting.bind_app_book(c.business,f.id,expected);
+    INSERT INTO webos_accounting.external_fx_binding VALUES
+        (wanted,side_value,f.id,webos_exchange.reference(f.subject,f.id,f.ordinal),book_id,mapping);
+    RETURN webos_accounting.external_fx_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.external_fx_post(wanted uuid,proof_value text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.external_fx_actor('replace'); c webos_accounting.external_fx_case;
+    r webos_accounting.external_fx_receipt; previous webos_accounting.external_fx_posting;
+    a webos_accounting.external_fx_binding; b webos_accounting.book; f webos_files.current_app_project;
+    denomination text; bank_delta bigint; clearing_delta bigint; fee bigint; lines jsonb; journal_doc jsonb; recorded bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    c:=webos_accounting.external_fx_access(wanted,who);
+    IF who<>c.bookkeeper THEN RAISE EXCEPTION 'The named bookkeeper must match the executed receipt' USING ERRCODE='42501'; END IF;
+    SELECT * INTO r FROM webos_accounting.external_fx_receipt WHERE exchange=wanted;
+    IF r.proof IS NULL OR r.proof IS DISTINCT FROM proof_value OR
+       (SELECT count(*) FROM webos_accounting.external_fx_binding WHERE exchange=wanted)<>2 THEN
+        RAISE EXCEPTION 'Review the exact receipt and connect both currency accounts before posting' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO previous FROM webos_accounting.external_fx_posting WHERE exchange=wanted;
+    IF FOUND THEN RETURN webos_accounting.external_fx_details(wanted); END IF;
+    FOR a IN SELECT * FROM webos_accounting.external_fx_binding WHERE exchange=wanted ORDER BY side DESC LOOP
+        IF a.side='sent' THEN
+            denomination:=r.sent_currency; fee:=r.sent_fee_minor;
+            bank_delta:=-(r.sent_minor+fee); clearing_delta:=r.sent_minor;
+        ELSE
+            denomination:=r.received_currency; fee:=r.received_fee_minor;
+            bank_delta:=r.received_minor; clearing_delta:=-(r.received_minor+fee);
+        END IF;
+        f:=webos_accounting.tender_source(c.manager,c.business,a.item,NULL,'accounting/1-json-1');
+        SELECT * INTO b FROM webos_accounting.tender_books(f,denomination) x WHERE x.local_id=a.book;
+        IF NOT webos_accounting.external_fx_mapping(b,a.mapping,fee) OR
+            coalesce(b.backup_header#>>'{settings,closeDate}','')>=r.executed_on::text THEN
+            RAISE EXCEPTION 'Use the signed currency accounts and open the original Accounting period' USING ERRCODE='WF409'; END IF;
+        lines:=jsonb_build_array(webos_accounting.tender_line(a.mapping->>'bank',bank_delta,'Outside bank movement'),
+            webos_accounting.tender_line(a.mapping->>'clearing',clearing_delta,'Executed exchange principal'));
+        IF fee>0 THEN
+            lines:=lines||jsonb_build_array(webos_accounting.tender_line(a.mapping->>'fee',fee,'Outside processor fee'));
+        END IF;
+        journal_doc:=jsonb_build_object('id','outside-fx-'||wanted||'-'||a.side,'num',r.external_ref||'-'||a.side,
+            'type','journal','date',r.executed_on,'memo',concat_ws(' · ',c.title,r.external_ref,denomination,a.side),'lines',lines);
+        INSERT INTO webos_accounting.external_fx_journal(exchange,side,journal) VALUES(wanted,a.side,journal_doc);
+        recorded:=webos_accounting.tender_write(f,b,journal_doc,who);
+        UPDATE webos_accounting.external_fx_journal SET revision=recorded WHERE (exchange,side)=(wanted,a.side);
+    END LOOP;
+    INSERT INTO webos_accounting.external_fx_posting VALUES(wanted,who,r.proof);
+    RETURN webos_accounting.external_fx_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.external_fx_keep_journals() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    IF EXISTS(SELECT FROM webos_accounting.external_fx_journal j JOIN webos_accounting.external_fx_binding a USING(exchange,side)
+        JOIN webos_accounting.external_fx_case c ON c.id=j.exchange
+        JOIN webos_accounting.external_fx_receipt f ON f.exchange=j.exchange
+        WHERE (c.manager,a.item)=(NEW.subject,NEW.id) AND NOT EXISTS(
+            SELECT FROM webos_accounting.snapshot s JOIN webos_accounting.book b USING(snapshot)
+            JOIN webos_accounting.record r ON (r.book,r.collection,r.id)=(b.book,'txns',j.journal->>'id')
+            WHERE (s.owner_subject,s.item,s.ordinal,b.local_id)=(NEW.subject,NEW.id,NEW.ordinal,a.book)
+              AND b.backup_header#>>'{settings,currency}'=CASE a.side WHEN 'sent' THEN f.sent_currency ELSE f.received_currency END
+              AND r.fields-ARRAY['attachments','createdAt','updatedAt']=j.journal-ARRAY['id','lines']
+              AND (SELECT jsonb_agg(n.fields||jsonb_build_object('accountId',n.account,'debit',n.debit,'credit',n.credit)
+                   ORDER BY n.position) FROM webos_accounting.journal_line n WHERE (n.book,n.txn)=(b.book,r.id))=j.journal->'lines'))
+    THEN RAISE EXCEPTION 'Keep both posted legs of the outside exchange in their original books' USING ERRCODE='WF409'; END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER external_fx_keep_journals AFTER INSERT ON webos_files.revision
+FOR EACH ROW WHEN (NEW.codec='accounting/1-json-1') EXECUTE FUNCTION webos_accounting.external_fx_keep_journals();
+
+CREATE FUNCTION webos_accounting.external_fx_rate_save(wanted uuid,rate_id uuid,as_of date,quote_value numeric,basis_value text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE c webos_accounting.external_fx_case; prior webos_accounting.external_fx_rate;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    c:=webos_accounting.external_fx_access(wanted,webos_accounting.external_fx_actor('replace'),'owner');
+    SELECT * INTO prior FROM webos_accounting.external_fx_rate WHERE id=rate_id;
+    IF FOUND THEN
+        IF (prior.exchange,prior.observed_on,prior.counter_per_base,prior.basis)
+            IS DISTINCT FROM (wanted,as_of,quote_value,basis_value) THEN
+            RAISE EXCEPTION 'Keep the original reporting rate and basis' USING ERRCODE='WF409'; END IF;
+        RETURN webos_accounting.external_fx_details(wanted);
+    END IF;
+    IF NOT EXISTS(SELECT FROM webos_accounting.external_fx_posting p JOIN webos_accounting.external_fx_receipt x USING(exchange)
+        WHERE p.exchange=wanted AND as_of BETWEEN x.executed_on AND (now() AT TIME ZONE 'UTC')::date) THEN
+        RAISE EXCEPTION 'Choose a reporting date from the executed exchange through today' USING ERRCODE='WF409'; END IF;
+    INSERT INTO webos_accounting.external_fx_rate(id,exchange,observed_on,counter_per_base,basis)
+        VALUES(rate_id,wanted,as_of,quote_value,basis_value);
+    RETURN webos_accounting.external_fx_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.external_fx_report_bytes(c webos_accounting.external_fx_case,r webos_accounting.external_fx_receipt,
+    s webos_accounting.external_fx_rate) RETURNS bytea LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH rows(pos,columns) AS (VALUES (0,ARRAY['Field','Value']),
+       (1,ARRAY['Exchange',c.title]),(2,ARRAY['Outside receipt',r.external_ref]),(3,ARRAY['Executed on',r.executed_on::text]),
+       (4,ARRAY['Receipt SHA-256',r.digest]),(5,ARRAY['Sent currency',r.sent_currency]),
+       (6,ARRAY['Executed principal sent',trim_scale(r.sent_minor/100.0)::text]),
+       (7,ARRAY['Sent-currency fee',trim_scale(r.sent_fee_minor/100.0)::text]),(8,ARRAY['Received currency',r.received_currency]),
+       (9,ARRAY['Actual credited proceeds',trim_scale(r.received_minor/100.0)::text]),
+       (10,ARRAY['Received-currency fee',trim_scale(r.received_fee_minor/100.0)::text]),
+       (11,ARRAY['Executed gross rate ('||r.received_currency||' per '||r.sent_currency||')',
+                trim_scale(round((r.received_minor+r.received_fee_minor)::numeric/r.sent_minor,8))::text]),
+       (12,ARRAY['Reporting date',s.observed_on::text]),
+       (13,ARRAY['Reporting rate ('||r.received_currency||' per '||r.sent_currency||')',trim_scale(s.counter_per_base)::text]),
+       (14,ARRAY['Reporting rate basis',s.basis]),
+       (15,ARRAY['Reported proceeds in '||r.sent_currency,trim_scale(round(r.received_minor/s.counter_per_base)/100.0)::text]),
+       (16,ARRAY['Report scope','Translation of actual credited proceeds for reporting. Both executed bank amounts retain their original currencies.']))
+    SELECT convert_to(string_agg(line,E'\r\n' ORDER BY pos)||E'\r\n','UTF8') FROM rows
+    CROSS JOIN LATERAL (SELECT string_agg('"'||replace(CASE WHEN v ~ '^[[:space:]]*[=+@-]' THEN ''''||v ELSE v END,'"','""')||'"',',' ORDER BY n) line
+        FROM unnest(columns) WITH ORDINALITY parts(v,n)) csv
+$$;
+
+CREATE FUNCTION webos_accounting.external_fx_publish(wanted uuid,rate_id uuid,nonce uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_accounting.external_fx_actor('replace'); c webos_accounting.external_fx_case;
+    r webos_accounting.external_fx_receipt; s webos_accounting.external_fx_rate; prior webos_accounting.external_fx_report;
+    origin_id bigint; offered uuid; data bytea; digest_value text; filename text; file_key text:='outside-fx/'||nonce;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    c:=webos_accounting.external_fx_access(wanted,who,'owner');
+    SELECT * INTO s FROM webos_accounting.external_fx_rate WHERE (exchange,id)=(wanted,rate_id);
+    IF s.id IS NULL THEN RAISE EXCEPTION 'Choose the saved reporting rate for this exchange' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO prior FROM webos_accounting.external_fx_report WHERE request=nonce;
+    IF FOUND AND prior.rate<>rate_id THEN RAISE EXCEPTION 'Keep the original report request and rate' USING ERRCODE='WF409'; END IF;
+    IF EXISTS(SELECT FROM webos_accounting.external_fx_report WHERE rate=rate_id) THEN
+        RETURN webos_accounting.external_fx_details(wanted); END IF;
+    SELECT * INTO r FROM webos_accounting.external_fx_receipt WHERE exchange=wanted;
+    SELECT revision INTO origin_id FROM webos_accounting.external_fx_journal WHERE (exchange,side)=(wanted,'received');
+    IF origin_id IS NULL THEN RAISE EXCEPTION 'Post the original exchange first' USING ERRCODE='WF409'; END IF;
+    data:=webos_accounting.external_fx_report_bytes(c,r,s);
+    digest_value:=encode(sha256(data),'hex');
+    filename:='Outside exchange report '||left(nonce::text,8)||'.csv';
+    INSERT INTO webos_files.content(bytes) VALUES(data) ON CONFLICT DO NOTHING;
+    IF who<>c.bookkeeper AND webos_business.allowed(c.business,c.business,c.bookkeeper,'bookkeep')
+        AND webos_files.app_available_to('records',c.bookkeeper) THEN
+        IF EXISTS(SELECT FROM webos_exchange.offer o WHERE (o.sender,o.request_id)=(who,nonce)) THEN
+            RAISE EXCEPTION 'Choose a new report request reference' USING ERRCODE='WF409'; END IF;
+        INSERT INTO webos_exchange.original(source,key,digest) VALUES(origin_id,file_key,digest_value);
+        INSERT INTO webos_exchange.offer(channel,sender,recipient,request_id,origin,label)
+            VALUES('records',who,c.bookkeeper,nonce,origin_id,
+                btrim(left('Exchange report · '||s.observed_on||' · '||trim_scale(s.counter_per_base)||' · '||c.title,160)))
+            RETURNING id INTO offered;
+        INSERT INTO webos_exchange.payload(offer,pos,filename,source,original_key)
+            VALUES(offered,1,filename,origin_id,file_key);
+    END IF;
+    INSERT INTO webos_accounting.external_fx_report VALUES(nonce,rate_id,origin_id,digest_value,filename,offered);
+    RETURN webos_accounting.external_fx_details(wanted);
+END $$;
+
+REVOKE ALL ON webos_accounting.external_fx_case,webos_accounting.external_fx_receipt,webos_accounting.external_fx_binding,
+    webos_accounting.external_fx_journal,webos_accounting.external_fx_posting,webos_accounting.external_fx_rate,
+    webos_accounting.external_fx_report FROM PUBLIC;
+DO $$
+DECLARE entry regprocedure;
+BEGIN
+    FOR entry IN SELECT p.oid::regprocedure FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+       WHERE n.nspname='webos_accounting' AND starts_with(p.proname,'external_fx_') LOOP
+        EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC',entry);
+    END LOOP;
+END $$;
+GRANT EXECUTE ON FUNCTION webos_accounting.external_fx_list(),webos_accounting.external_fx_people(uuid),webos_accounting.external_fx_details(uuid),
+    webos_accounting.external_fx_start(uuid,uuid,text,text,text),webos_accounting.external_fx_originals(uuid,uuid,text),
+    webos_accounting.external_fx_submit(uuid,uuid,text,text,text,jsonb),webos_accounting.external_fx_download(uuid,uuid),
+    webos_accounting.external_fx_books(uuid,text,uuid,text),webos_accounting.external_fx_bind(uuid,text,uuid,text,text,jsonb),
+    webos_accounting.external_fx_post(uuid,text),webos_accounting.external_fx_rate_save(uuid,uuid,date,numeric,text),
+    webos_accounting.external_fx_publish(uuid,uuid,uuid) TO :"files_role";
+
+COMMIT;

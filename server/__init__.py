@@ -8,6 +8,7 @@ import threading
 import time
 
 from datetime import date
+from decimal import Decimal
 from uuid import UUID
 
 from aiohttp import web
@@ -104,6 +105,22 @@ RESTRICTED_FIELDS = {
 }
 RESTRICTED_READS = ('restricted-list', 'restricted-details', 'restricted-options', 'restricted-original',
                     'restricted-expense-options', 'restricted-account-options')
+EXTERNAL_FX_FIELDS = {
+    'external-fx-list': (),
+    'external-fx-people': ('team',),
+    'external-fx-details': ('exchange',),
+    'external-fx-start': ('exchange', 'team', 'title', 'processor', 'bookkeeper'),
+    'external-fx-originals': ('exchange', *TENDER_SOURCE),
+    'external-fx-submit': ('exchange', *TENDER_SOURCE, 'original', 'digest', 'facts'),
+    'external-fx-download': ('exchange', 'rateId'),
+    'external-fx-books': ('exchange', 'side', *TENDER_SOURCE),
+    'external-fx-bind': ('exchange', 'side', *TENDER_SOURCE, 'book', 'mapping'),
+    'external-fx-post': ('exchange', 'proof'),
+    'external-fx-rate-save': ('exchange', 'rateId', 'date', 'quote', 'basis'),
+    'external-fx-publish': ('exchange', 'rateId', 'requestId'),
+}
+EXTERNAL_FX_READS = ('external-fx-list', 'external-fx-people', 'external-fx-details', 'external-fx-originals',
+                     'external-fx-download', 'external-fx-books')
 
 
 def identifier(value):
@@ -361,6 +378,90 @@ def restricted_request(store, principal, request):
     return result
 
 
+def external_fx_day(value):
+    if isinstance(value, str) and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', value):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            pass
+    raise Denied('Choose a valid exchange or reporting date')
+
+
+def external_fx_facts(value):
+    if not isinstance(value, dict):
+        raise Denied('Review the completed outside exchange')
+    currencies = ('sentCurrency', 'receivedCurrency')
+    principal = ('sentMinor', 'receivedMinor')
+    fees = ('sentFeeMinor', 'receivedFeeMinor')
+    exact(value, ('reference', 'date', *currencies, *principal, *fees))
+    if any(not isinstance(value[k], str) or not re.fullmatch('[A-Z]{3}', value[k]) or value[k] == 'XCC' for k in currencies):
+        raise Denied('Enter the two outside bank currency codes')
+    return Jsonb({
+        'reference': tender_text(value['reference'], 120),
+        'date': external_fx_day(value['date']).isoformat(),
+        **{k: value[k] for k in currencies},
+        **{k: integer(value[k], 1, 90_071_992_547_409) for k in principal},
+        **{k: integer(value[k], 0, 90_071_992_547_409) for k in fees},
+    })
+
+
+def external_fx_value(request, field):
+    value = request[field]
+    if field == 'rateId' and value is None and request['operation'] == 'external-fx-download':
+        return None
+    if field in ('exchange', 'team', 'project', 'rateId', 'requestId'):
+        return UUID(identifier(value))
+    if field == 'revision':
+        return project_revision(identifier(request['project']), value)
+    if field in ('processor', 'bookkeeper'):
+        return tender_person(value)
+    if field in ('digest', 'proof'):
+        return restricted_digest(value)
+    if field == 'facts':
+        return external_fx_facts(value)
+    if field == 'date':
+        return external_fx_day(value)
+    if field == 'quote':
+        if not isinstance(value, str) or not re.fullmatch(r'[0-9]{1,10}([.][0-9]{1,8})?', value) or Decimal(value) <= 0:
+            raise Denied('Enter a positive reporting rate with up to eight decimal places')
+        return Decimal(value)
+    if field == 'mapping':
+        if not isinstance(value, dict):
+            raise Denied('Choose the exchange accounts')
+        exact(value, ('bank', 'clearing', 'fee'))
+        return Jsonb({key: None if key == 'fee' and account is None else tender_text(account, 160)
+                      for key, account in value.items()})
+    if field == 'side':
+        if value not in ('sent', 'received'):
+            raise Denied('Choose the sent or received currency')
+        return value
+    return tender_text(value, 500 if field == 'basis' else 384 if field == 'original' else 160)
+
+
+def external_fx_request(store, principal, request):
+    if principal.kind != 'registered':
+        raise Denied('Sign in for outside currency exchange')
+    operation = request['operation']
+    fields = EXTERNAL_FX_FIELDS[operation]
+    exact(request, ('resource', 'operation', *fields))
+    values = tuple(external_fx_value(request, field) for field in fields)
+    transaction = store.tree if operation in EXTERNAL_FX_READS else store.mutation
+    command = operation.replace('-', '_')
+    placeholders = ','.join('%s' for _ in fields)
+    with transaction(principal) as db:
+        try:
+            result, = db.execute(f'SELECT webos_accounting.{command}({placeholders})', values).fetchone()
+        except psycopg.errors.InsufficientPrivilege as error:
+            raise web.HTTPForbidden(text='This outside exchange action is unavailable to your account') from error
+        except psycopg.Error as error:
+            if error.sqlstate == 'WF409':
+                raise web.HTTPConflict(text=error.diag.message_primary) from error
+            raise
+    if operation == 'external-fx-post' and store.on_project_activity:
+        store.on_project_activity(principal)
+    return result
+
+
 def project_receipt(row):
     project, title, revision, digest, size = row[:5]
     return {'id': str(project), 'title': title, 'acceptedRevision': revision, 'sha256': digest, 'bytes': size}
@@ -417,6 +518,8 @@ def dispatch(store, principal, request):
         return shared_request(store, principal, request)
     if op in RESTRICTED_FIELDS:
         return restricted_request(store, principal, request)
+    if op in EXTERNAL_FX_FIELDS:
+        return external_fx_request(store, principal, request)
     if op not in ('undo-statement', 'undo-app-statement'):
         raise Denied('Unknown Accounting operation')
     catalog = op == 'undo-app-statement'
