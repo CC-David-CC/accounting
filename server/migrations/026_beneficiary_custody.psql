@@ -298,7 +298,8 @@ BEGIN
     f:=webos_accounting.tender_source(who,p.business,project_id,expected,'contracts/1-json-1');
     SELECT * INTO chosen FROM webos_accounting.custody_contract_rows(f,p.currency) x WHERE (x.agreement,x.document,x.digest)=
         (terms->>'agreement',terms->>'document',terms->>'digest');
-    IF NOT FOUND OR EXISTS(SELECT FROM webos_accounting.custody_holding h WHERE (h.pool,h.original)=(pool_id,chosen.digest)) THEN
+    IF NOT FOUND OR EXISTS(SELECT FROM webos_accounting.custody_holding existing
+            WHERE (existing.pool,existing.original)=(pool_id,chosen.digest)) THEN
         RAISE EXCEPTION 'Choose a new dated custody agreement in the account currency' USING ERRCODE='WF409'; END IF;
     PERFORM webos_teams.bind_app_project(p.business,f.id,expected,'contracts/1-json-1');
     original:=webos_exchange.reference(f.subject,f.id,f.ordinal);
