@@ -60,6 +60,8 @@ export function mount(host) {
       installCashForecast(studio,context,controller.signal);
       const {installRegionalConsolidation} = await import('./regional-consolidation.mjs');
       installRegionalConsolidation(studio,context,controller.signal);
+      const {installOwnerPackets} = await import('./owner-packets.mjs');
+      installOwnerPackets(studio,context,controller.signal);
       const {installTeamProjects} = await import('./team-projects.mjs');
       await installTeamProjects(studio,context,controller.signal,manifest);
     }).catch(error => {

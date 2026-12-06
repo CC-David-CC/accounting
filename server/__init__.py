@@ -181,6 +181,13 @@ REGIONAL_FIELDS = {
     'regional-issue-local': ('id', 'business', 'scope', 'title', 'starts', 'through', 'accounting', 'inventory'),
     'regional-issue-group': ('id', 'title', 'currency', 'locals', 'rates', 'trades'),
 }
+OWNER_PACKET_FIELDS = {
+    'owner-packet-options': (),
+    'owner-packet-list': (),
+    'owner-packet-read': ('id',),
+    'owner-packet-content': ('id',),
+    'owner-packet-issue': ('id', 'business', 'project', 'revision', 'book', 'owner', 'title', 'starts', 'through', 'property'),
+}
 LOAN_MAX_CC = 90_071_992_547_409
 
 
@@ -829,9 +836,35 @@ def regional_request(store, principal, request):
                   regional_ids(request['rates'], 0, 24), regional_ids(request['trades'], 0, 48))
     else:
         values = tuple(UUID(identifier(request[field])) for field in fields)
-    transaction = store.mutation if operation.startswith('regional-issue-') else store.tree
+    return signed_accounting_result(store, principal, operation, values, operation.startswith('regional-issue-'))
+
+
+def owner_packet_request(store, principal, request):
+    if principal.kind != 'registered':
+        raise Denied('Sign in for owner packets')
+    operation = request['operation']
+    fields = OWNER_PACKET_FIELDS[operation]
+    exact(request, ('resource', 'operation', *fields))
+    writing = operation == 'owner-packet-issue'
+    if writing:
+        owner = request['owner']
+        if not isinstance(owner, str) or not owner.startswith('user:'):
+            raise Denied('Choose a registered company owner')
+        identifier(owner.removeprefix('user:'))
+        project = identifier(request['project'])
+        values = (UUID(identifier(request['id'])), UUID(identifier(request['business'])), UUID(project),
+                  project_revision(project, request['revision']), tender_text(request['book'], 160), owner,
+                  tender_text(request['title'], 120), external_fx_day(request['starts']), external_fx_day(request['through']),
+                  None if request['property'] is None else tender_text(request['property'], 160))
+    else:
+        values = tuple(UUID(identifier(request[field])) for field in fields)
+    return signed_accounting_result(store, principal, operation, values, writing)
+
+
+def signed_accounting_result(store, principal, operation, values, writing):
+    transaction = store.mutation if writing else store.tree
     command = operation.replace('-', '_')
-    placeholders = ','.join('%s' for _ in fields)
+    placeholders = ','.join('%s' for _ in values)
     with transaction(principal) as db:
         try:
             result, = db.execute(f'SELECT webos_accounting.{command}({placeholders})', values).fetchone()
@@ -914,6 +947,8 @@ def dispatch(store, principal, request):
         return forecast_request(store, principal, request)
     if op in REGIONAL_FIELDS:
         return regional_request(store, principal, request)
+    if op in OWNER_PACKET_FIELDS:
+        return owner_packet_request(store, principal, request)
     if op not in ('undo-statement', 'undo-app-statement'):
         raise Denied('Unknown Accounting operation')
     catalog = op == 'undo-app-statement'
