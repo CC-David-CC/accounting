@@ -164,6 +164,13 @@ INTERCOMPANY_FIELDS = {
     'intercompany-publish': ('trade', 'report', 'through', 'sellerProject', 'sellerBook', 'sellerRevision',
                              'buyerProject', 'buyerBook', 'buyerRevision'),
 }
+FORECAST_FIELDS = {
+    'forecast-list': (),
+    'forecast-scopes': (),
+    'forecast-options': ('business', 'scope'),
+    'forecast-register': ('id', 'business', 'scope', 'title', 'sources'),
+    'forecast-open': ('id', 'through'),
+}
 LOAN_MAX_CC = 90_071_992_547_409
 
 
@@ -706,6 +713,61 @@ def intercompany_request(store, principal, request):
     return result
 
 
+def forecast_sources(value):
+    if not isinstance(value, list) or not 1 <= len(value) <= 24:
+        raise Denied('Choose saved sources for the forecast')
+    references = []
+    for source in value:
+        if not isinstance(source, dict) or source.get('kind') not in ('accounting', 'contracts', 'inventory', 'invoicing'):
+            raise Denied('Choose a supported forecast project')
+        kind = source['kind']
+        fields = ('kind', 'project', 'revision', 'book')
+        exact(source, (*fields, 'agreements') if kind == 'contracts' else fields)
+        project = identifier(source['project'])
+        book = tender_text(source['book'], 160) if kind == 'accounting' else ''
+        if source['book'] != book:
+            raise Denied('Select the original forecast book')
+        reference = dict(kind=kind, project=project, revision=project_revision(project, source['revision']), book=book)
+        if kind == 'contracts':
+            items = source['agreements']
+            if not isinstance(items, list) or not 1 <= len(items) <= 120 or any(not isinstance(item, dict) for item in items):
+                raise Denied('Choose recorded forecast obligations')
+            obligations = []
+            for item in items:
+                exact(item, ('agreement', 'obligation'))
+                obligations.append({key: tender_text(item[key], 64) for key in ('agreement', 'obligation')})
+            reference['agreements'] = sorted(obligations, key=lambda item: item['agreement'])
+        references.append(reference)
+    return Jsonb(references)
+
+
+def forecast_request(store, principal, request):
+    if principal.kind != 'registered':
+        raise Denied('Sign in for the cash forecast')
+    operation = request['operation']
+    fields = FORECAST_FIELDS[operation]
+    exact(request, ('resource', 'operation', *fields))
+    values = tuple(forecast_sources(request[field]) if field == 'sources' else
+                   tender_text(request[field], 120) if field == 'title' else
+                   external_fx_day(request[field]) if field == 'through' else
+                   UUID(identifier(request[field])) for field in fields)
+    transaction = store.mutation if operation == 'forecast-register' else store.tree
+    command = operation.replace('-', '_')
+    placeholders = ','.join('%s' for _ in fields)
+    with transaction(principal) as db:
+        try:
+            result, = db.execute(f'SELECT webos_accounting.{command}({placeholders})', values).fetchone()
+        except psycopg.errors.InsufficientPrivilege as error:
+            raise web.HTTPForbidden(text=error.diag.message_primary) from error
+        except psycopg.errors.InvalidParameterValue as error:
+            raise web.HTTPBadRequest(text=error.diag.message_primary) from error
+        except psycopg.Error as error:
+            if error.sqlstate == 'WF409':
+                raise web.HTTPConflict(text=error.diag.message_primary) from error
+            raise
+    return {'id': str(result)} if operation == 'forecast-register' else result
+
+
 def project_request(store, principal, request):
     op = request['operation']
     exact(request, ('resource', 'operation', *PROJECT_FIELDS[op]))
@@ -770,6 +832,8 @@ def dispatch(store, principal, request):
         return commercial_loan_request(store, principal, request)
     if op in INTERCOMPANY_FIELDS:
         return intercompany_request(store, principal, request)
+    if op in FORECAST_FIELDS:
+        return forecast_request(store, principal, request)
     if op not in ('undo-statement', 'undo-app-statement'):
         raise Denied('Unknown Accounting operation')
     catalog = op == 'undo-app-statement'

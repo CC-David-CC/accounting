@@ -1,0 +1,414 @@
+BEGIN;
+
+-- Keep calculations in the original currency. All book amounts in this
+-- migration are Accounting hundredths. Wallet projections use whole CC.
+CREATE FUNCTION webos_accounting.forecast_day(value text) RETURNS date
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT CASE WHEN value ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+                AND pg_input_is_valid(value,'date') THEN value::date END
+$$;
+
+CREATE FUNCTION webos_accounting.forecast_bank_rows(b webos_accounting.book, observation_day date)
+RETURNS TABLE(account text,name text,currency text,classification text,amount numeric)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT a.id,a.fields->>'name',coalesce(b.backup_header#>>'{settings,currency}','USD'),
+           CASE WHEN EXISTS(SELECT FROM webos_accounting.custody_account p
+                     JOIN webos_accounting.snapshot s ON s.snapshot=b.snapshot
+                     WHERE (p.custodian,p.item,p.book,p.bank)=(s.owner_subject,s.item,b.local_id,a.id))
+                THEN 'client-and-restricted' ELSE 'operating' END,
+           coalesce(sum(webos_accounting.statement_movement(b.book,t.id,a.id)),0)
+    FROM webos_accounting.record a
+    LEFT JOIN webos_accounting.record t ON (t.book,t.collection)=(a.book,'txns')
+      AND webos_accounting.forecast_day(t.fields->>'date')<=observation_day
+      AND t.fields->>'deletedAt' IS NULL
+    WHERE (a.book,a.collection,a.fields->>'type')=(b.book,'accounts','bank')
+    GROUP BY a.id,a.fields
+$$;
+
+CREATE FUNCTION webos_accounting.forecast_open_documents(b webos_accounting.book, observation_day date)
+RETURNS TABLE(id text,reference text,title text,kind text,currency text,due date,total numeric,remaining numeric,customer text)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH transactions AS MATERIALIZED (
+        SELECT r.id,r.fields AS data FROM webos_accounting.record r
+        WHERE (r.book,r.collection)=(b.book,'txns') AND r.fields->>'deletedAt' IS NULL
+          AND r.fields->'voided' IS DISTINCT FROM 'true'::jsonb
+          AND webos_accounting.forecast_day(r.fields->>'date')<=observation_day
+    ), accounts AS (
+        SELECT a.fields->>'role' AS role,a.id FROM webos_accounting.record a
+        WHERE (a.book,a.collection)=(b.book,'accounts') AND a.fields->>'role' IN ('ar','ap')
+    ), applied AS (
+        SELECT item->>'txnId' AS target,sum(webos_accounting.statement_units(item->'amount')) AS amount
+        FROM transactions t CROSS JOIN LATERAL jsonb_array_elements(coalesce(nullif(t.data->'applied','null'),'[]')) item
+        WHERE t.data->>'type' IN ('payment','creditMemo','billPayment','vendorCredit') GROUP BY 1
+    )
+    SELECT d.id,nullif(btrim(d.data->>'ref'),''),coalesce(nullif(d.data->>'num',''),d.id),d.data->>'type',
+        coalesce(b.backup_header#>>'{settings,currency}','USD'),
+        coalesce(webos_accounting.forecast_day(d.data->>'dueDate'),webos_accounting.forecast_day(d.data->>'date')),
+        abs(delta),greatest(0,abs(delta)-coalesce(a.amount,0)),contact.fields->>'displayName'
+    FROM transactions d JOIN accounts chart ON chart.role=CASE d.data->>'type' WHEN 'invoice' THEN 'ar' WHEN 'bill' THEN 'ap' END
+    CROSS JOIN LATERAL (SELECT webos_accounting.statement_movement(b.book,d.id,chart.id) AS delta) value
+    LEFT JOIN applied a ON a.target=d.id
+    LEFT JOIN webos_accounting.record contact ON (contact.book,contact.collection,contact.id)=(b.book,'contacts',d.data->>'contactId')
+    WHERE delta<>0
+$$;
+
+CREATE FUNCTION webos_accounting.forecast_issued_invoices(invoice_book jsonb, observation_day date)
+RETURNS TABLE(id text,reference text,title text,kind text,currency text,due date,total numeric,remaining numeric,customer text)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT d.body->>'id',nullif(btrim(d.body->>'reference'),''),coalesce(nullif(d.body->>'number',''),d.body->>'id'),
+           'invoicing',denom.currency,coalesce(webos_accounting.forecast_day(d.body->>'dueDate'),
+                                              webos_accounting.forecast_day(d.body->>'issueDate')),
+           amount.total,greatest(0,amount.total-coalesce(paid.amount,0)),client.name
+    FROM webos_invoice.documents(invoice_book) d
+    CROSS JOIN LATERAL (SELECT coalesce(d.body->>'currency','USD') AS currency) denom
+    CROSS JOIN LATERAL webos_invoice.amounts(d.body) amount
+    LEFT JOIN LATERAL (SELECT c->>'name' AS name FROM jsonb_array_elements(invoice_book#>'{backup,clients}') c
+                       WHERE c->>'id'=d.body->>'clientId' LIMIT 1) client ON true
+    LEFT JOIN LATERAL (
+        SELECT sum(webos_invoice.minor_units(p->'amount',denom.currency)) AS amount
+        FROM jsonb_array_elements(coalesce(nullif(d.body->'payments','null'),'[]')) p
+        WHERE p->>'deletedAt' IS NULL AND webos_accounting.forecast_day(p->>'date')<=observation_day
+    ) paid ON true
+    WHERE d.body->>'kind'='invoice' AND d.body->>'status'='sent' AND d.body->>'deletedAt' IS NULL
+      AND webos_accounting.forecast_day(d.body->>'issueDate')<=observation_day
+      AND coalesce(webos_accounting.forecast_day(d.body#>>'{writeOff,date}'), 'infinity'::date)>observation_day
+$$;
+
+CREATE FUNCTION webos_accounting.forecast_purchase_orders(stockroom jsonb)
+RETURNS TABLE(id text,reference text,title text,currency text,due date,ordered numeric,received numeric,unreceived numeric)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT p->>'id',coalesce(nullif(btrim(p->>'reference'),''),p->>'id'),
+        concat_ws(' · ',nullif(p->>'supplierName',''),coalesce(nullif(p->>'reference',''),p->>'id')),
+        coalesce(nullif(p->>'currency',''),stockroom#>>'{backup,data,settings,currency}'),
+        webos_accounting.forecast_day(p->>'expectedDate'),cost.ordered,cost.received,
+        CASE WHEN coalesce(p->>'status','ordered') IN ('ordered','partial') THEN cost.unreceived ELSE 0 END
+    FROM jsonb_array_elements(stockroom#>'{backup,data,orders}') p
+    CROSS JOIN LATERAL (
+        SELECT sum(round(100*units.qty*units.price)) AS ordered,
+            sum(round(100*units.arrived*units.price)) AS received,
+            sum(round(100*greatest(units.qty-units.arrived,0)*units.price)) AS unreceived
+        FROM jsonb_array_elements(p->'lines') l
+        CROSS JOIN LATERAL (SELECT (l->>'qty')::numeric AS qty,coalesce((l->>'price')::numeric,0) AS price,
+            coalesce((l->>'received')::numeric,CASE WHEN p->>'status'='received' THEN (l->>'qty')::numeric ELSE 0 END) AS arrived
+        ) units WHERE units.qty>0 AND units.price>0
+    ) cost
+    WHERE coalesce(p->>'status','ordered') IN ('ordered','partial','received','closed','cancelled')
+      AND cost.ordered>0
+$$;
+
+CREATE FUNCTION webos_accounting.forecast_town_transfers(team uuid, scope_id uuid, deadline date)
+RETURNS TABLE(id uuid,title text,due date,principal numeric,fee bigint,payee text,purpose text)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT c.id,l.title,c.due,c.principal-coalesce(paid.amount,0),
+           CASE WHEN c.payee='party:'||team THEN 0 ELSE webos_ledger.transfer_price() END,c.payee,c.purpose
+    FROM webos_accounting.public_budget b JOIN webos_accounting.budget_commitment c ON c.budget=b.id
+    JOIN webos_accounting.appropriation l ON (l.budget,l.id)=(c.budget,c.line)
+    JOIN webos_accounting.budget_authorization a ON a.commitment=c.id
+    LEFT JOIN LATERAL (
+        SELECT sum(o.amount) AS amount FROM webos_business.transfer_signature s
+        JOIN webos_ledger.operations o ON o.seq=s.operation
+        WHERE (o.subject,o.kind,o.status,s.purpose)=('party:'||team,'transfer','posted',c.purpose)
+          AND webos_ledger.receipt(o)->>'recipient'=c.payee
+          AND NOT EXISTS(SELECT FROM webos_ledger.operations rev
+              WHERE (rev.related,rev.kind,rev.status)=(o.reference,'reversal','posted'))
+    ) paid ON true
+    WHERE b.business=team AND (scope_id=team OR l.scope=scope_id) AND l.currency='CC'
+      AND c.due<=deadline AND c.principal>coalesce(paid.amount,0)
+$$;
+
+CREATE TABLE webos_accounting.cash_forecast (
+    id uuid PRIMARY KEY,
+    business uuid NOT NULL,
+    scope uuid NOT NULL,
+    title text NOT NULL CHECK(title=btrim(title) AND length(title) BETWEEN 1 AND 120),
+    author text NOT NULL REFERENCES webos_identity.subject,
+    created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    FOREIGN KEY(business,scope) REFERENCES webos_business.scope(business,id)
+);
+CREATE INDEX cash_forecast_by_scope ON webos_accounting.cash_forecast(business,scope);
+CREATE TABLE webos_accounting.cash_forecast_source (
+    forecast uuid REFERENCES webos_accounting.cash_forecast ON DELETE CASCADE,
+    item uuid NOT NULL,
+    kind text NOT NULL CHECK(kind IN ('accounting','contracts','inventory','invoicing')),
+    local_book text NOT NULL,
+    original bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    PRIMARY KEY(forecast,item,local_book),
+    CHECK((kind='accounting')=(local_book<>''))
+);
+CREATE TABLE webos_accounting.cash_forecast_contract (
+    forecast uuid,
+    item uuid,
+    local_book text NOT NULL DEFAULT '' CHECK(local_book=''),
+    agreement text,
+    obligation text NOT NULL,
+    PRIMARY KEY(forecast,item,agreement),
+    FOREIGN KEY(forecast,item,local_book) REFERENCES webos_accounting.cash_forecast_source ON DELETE CASCADE
+);
+ALTER TABLE webos_accounting.cash_forecast ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.cash_forecast_source ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.cash_forecast_contract ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_accounting.forecast_scope(team uuid,scope_id uuid,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT webos_business.owns(team,who) OR webos_business.allowed(team,scope_id,who,'bookkeep')
+           OR webos_business.allowed(team,scope_id,who,'manage')
+$$;
+
+CREATE FUNCTION webos_accounting.forecast_usable_source(who text,item_id uuid,native_book text,team uuid,scope_id uuid)
+RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT NOT EXISTS(SELECT FROM webos_teams.project p WHERE (p.owner_subject,p.item)=(who,item_id) AND p.business<>team)
+       AND NOT EXISTS(SELECT FROM webos_teams.working_copy p WHERE (p.worker,p.item)=(who,item_id))
+       AND NOT EXISTS(SELECT FROM webos_business.branch_source s WHERE (s.author,s.item)=(who,item_id)
+             AND (nullif(s.native_branch,'') IS NULL OR s.native_branch=native_book)
+             AND (s.business,s.scope)<>(team,scope_id))
+       AND NOT EXISTS(SELECT FROM webos_accounting.cash_forecast_source s
+             JOIN webos_exchange.file_revision r ON r.revision=s.original
+             JOIN webos_accounting.cash_forecast a ON a.id=s.forecast
+             WHERE (r.owner_subject,s.item,s.local_book)=(who,item_id,native_book)
+               AND (a.business,a.scope)<>(team,scope_id))
+$$;
+
+CREATE FUNCTION webos_accounting.forecast_agreements(f webos_files.current_app_project)
+RETURNS TABLE(agreement text,obligation text,title text,duty text,due date,currency text,amount numeric)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT c.id,o.id,c.title,o.duty,webos_accounting.forecast_day(o.due),c.currency,round(c.amount*100)
+    FROM webos_contracts.book b JOIN webos_contracts.contract c USING(book)
+    JOIN webos_contracts.obligation o ON (o.book,o.contract)=(c.book,c.id)
+    WHERE (b.owner_subject,b.item,b.ordinal)=(f.subject,f.id,f.ordinal)
+      AND c.status='active' AND c.amount>0 AND c.currency IS NOT NULL AND c.attrs->>'deletedAt' IS NULL
+      AND o.responsible IN ('us','mutual') AND NOT coalesce(o.done,false)
+      AND webos_accounting.forecast_day(o.due) IS NOT NULL
+$$;
+
+CREATE FUNCTION webos_accounting.forecast_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.require_app_project('accounting/1-json-1','read');
+BEGIN
+    RETURN coalesce((SELECT jsonb_agg(to_jsonb(f) ORDER BY f.title,f.id) FROM (
+      SELECT a.id,a.title,a.business,a.scope,b.name AS company,s.name AS location
+      FROM webos_accounting.cash_forecast a JOIN webos_business.scope s ON (s.business,s.id)=(a.business,a.scope)
+      JOIN webos_teams.business b ON b.id=a.business
+      WHERE webos_accounting.forecast_scope(a.business,a.scope,who) ORDER BY a.title,a.id LIMIT 100) f),'[]');
+END $$;
+
+CREATE FUNCTION webos_accounting.forecast_scopes() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.require_app_project('accounting/1-json-1','read');
+BEGIN
+    RETURN coalesce((SELECT jsonb_agg(to_jsonb(f) ORDER BY f.company,f.location,f.scope) FROM (
+      SELECT b.name AS company,s.name AS location,s.business,s.id AS scope
+      FROM webos_business.scope s JOIN webos_teams.business b ON b.id=s.business
+      WHERE webos_accounting.forecast_scope(s.business,s.id,who) ORDER BY b.name,s.name,s.id LIMIT 100) f),'[]');
+END $$;
+
+CREATE FUNCTION webos_accounting.forecast_options(team uuid,scope_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.require_app_project('accounting/1-json-1','read');
+BEGIN
+    IF NOT webos_accounting.forecast_scope(team,scope_id,who) OR NOT EXISTS(SELECT FROM webos_business.scope s
+       WHERE (s.business,s.id)=(team,scope_id)) THEN RAISE EXCEPTION 'Forecast scope unavailable' USING ERRCODE='42501'; END IF;
+    RETURN coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY x.kind,x.title,x.id,x.book) FROM (
+      SELECT f.id,f.title,f.id::text||'.'||f.ordinal AS revision,split_part(f.codec,'/',1) AS kind,
+             coalesce(b.local_id,'') AS book,coalesce(b.profile->>'name',b.backup_header#>>'{settings,company,name}') AS book_name,
+             b.backup_header#>>'{settings,currency}' AS currency,
+             CASE WHEN f.codec='contracts/1-json-1' THEN (SELECT coalesce(jsonb_agg(to_jsonb(c) ORDER BY c.due,c.agreement,c.obligation),'[]')
+                  FROM webos_accounting.forecast_agreements(f) c) END AS commitments
+      FROM webos_files.current_app_project f
+      LEFT JOIN webos_accounting.snapshot a ON (a.owner_subject,a.item,a.ordinal)=(f.subject,f.id,f.ordinal) AND f.codec='accounting/1-json-1'
+      LEFT JOIN webos_accounting.book b ON b.snapshot=a.snapshot
+      WHERE f.subject=who AND f.codec IN ('accounting/1-json-1','contracts/1-json-1','inventory/1-json-1','invoicing/1-json-1')
+        AND (f.codec<>'accounting/1-json-1' OR b.book IS NOT NULL)
+        AND webos_files.app_available_to(split_part(f.codec,'/',1),who)
+        AND webos_accounting.forecast_usable_source(who,f.id,coalesce(b.local_id,''),team,scope_id)
+      ORDER BY kind,f.title,f.id,book LIMIT 150) x),'[]');
+END $$;
+
+CREATE FUNCTION webos_accounting.forecast_register(wanted uuid,team uuid,scope_id uuid,caption text,sources jsonb) RETURNS uuid
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.require_app_project('accounting/1-json-1','replace');
+    prior webos_accounting.cash_forecast; item jsonb; option jsonb; options jsonb; source webos_files.current_app_project;
+    terms jsonb; choice jsonb; requested jsonb; accepted jsonb;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF NOT webos_accounting.forecast_scope(team,scope_id,who) OR NOT EXISTS(SELECT FROM webos_business.scope s
+       WHERE (s.business,s.id)=(team,scope_id)) THEN RAISE EXCEPTION 'Forecast scope unavailable' USING ERRCODE='42501'; END IF;
+    IF jsonb_typeof(sources) IS DISTINCT FROM 'array' OR jsonb_array_length(sources) NOT BETWEEN 1 AND 24
+       OR NOT EXISTS(SELECT FROM jsonb_array_elements(sources) s WHERE s->>'kind'='accounting') THEN
+        RAISE EXCEPTION 'Choose at least one saved Accounting book' USING ERRCODE='22023'; END IF;
+    SELECT * INTO prior FROM webos_accounting.cash_forecast WHERE id=wanted;
+    IF FOUND THEN
+        IF (prior.business,prior.scope,prior.title,prior.author) IS DISTINCT FROM (team,scope_id,caption,who) THEN
+            RAISE EXCEPTION 'This forecast reference has different terms' USING ERRCODE='WF409'; END IF;
+        SELECT jsonb_agg(jsonb_build_array(s->>'project',s->>'book',s->>'revision',coalesce(s->'agreements','[]')) ORDER BY s->>'project',s->>'book')
+            INTO requested FROM jsonb_array_elements(sources) s;
+        SELECT jsonb_agg(jsonb_build_array(s.item::text,s.local_book,r.token,
+             coalesce((SELECT jsonb_agg(jsonb_build_object('agreement',c.agreement,'obligation',c.obligation) ORDER BY c.agreement)
+                       FROM webos_accounting.cash_forecast_contract c WHERE (c.forecast,c.item)=(s.forecast,s.item)),'[]'))
+             ORDER BY s.item::text,s.local_book) INTO accepted
+        FROM webos_accounting.cash_forecast_source s JOIN webos_exchange.revision_info r ON r.revision=s.original
+        WHERE s.forecast=wanted;
+        IF requested IS DISTINCT FROM accepted THEN RAISE EXCEPTION 'This forecast already uses different source revisions' USING ERRCODE='WF409'; END IF;
+        RETURN wanted;
+    END IF;
+
+    options:=webos_accounting.forecast_options(team,scope_id);
+    INSERT INTO webos_accounting.cash_forecast(id,business,scope,title,author) VALUES(wanted,team,scope_id,caption,who);
+    FOR item IN SELECT value FROM jsonb_array_elements(sources) LOOP
+        SELECT o INTO option FROM jsonb_array_elements(options) o WHERE (o->>'id',o->>'kind',o->>'book',o->>'revision')=
+            (item->>'project',item->>'kind',item->>'book',item->>'revision');
+        IF NOT FOUND THEN RAISE EXCEPTION 'Choose a current original project in this forecast scope' USING ERRCODE='WF409'; END IF;
+        SELECT * INTO STRICT source FROM webos_files.current_app_project f WHERE (f.subject,f.id)=(who,(option->>'id')::uuid);
+        INSERT INTO webos_accounting.cash_forecast_source VALUES(wanted,source.id,option->>'kind',option->>'book',
+            webos_exchange.reference(who,source.id,source.ordinal));
+        IF option->>'kind'='contracts' THEN
+            terms:=item->'agreements';
+            IF jsonb_typeof(terms) IS DISTINCT FROM 'array' OR jsonb_array_length(terms) NOT BETWEEN 1 AND 120 THEN
+                RAISE EXCEPTION 'Choose each contract and its recorded payment obligation' USING ERRCODE='22023'; END IF;
+            FOR choice IN SELECT value FROM jsonb_array_elements(terms) LOOP
+                IF NOT EXISTS (SELECT FROM jsonb_array_elements(option->'commitments') c WHERE (c->>'agreement',c->>'obligation')=
+                    (choice->>'agreement',choice->>'obligation')) THEN
+                    RAISE EXCEPTION 'Choose an active dated commitment in the accepted Contracts book' USING ERRCODE='WF409'; END IF;
+                INSERT INTO webos_accounting.cash_forecast_contract(forecast,item,agreement,obligation)
+                    VALUES(wanted,source.id,choice->>'agreement',choice->>'obligation');
+            END LOOP;
+        END IF;
+    END LOOP;
+    RETURN wanted;
+EXCEPTION WHEN unique_violation THEN
+    RAISE EXCEPTION 'Use each original project, book and contract once per forecast' USING ERRCODE='WF409';
+END $$;
+
+CREATE FUNCTION webos_accounting.forecast_wallet(who text) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_build_object('payer',who,
+        'regularSettled',coalesce(r.balance,0)::text,'regularHeld',coalesce(r.held,0)::text,
+        'regularAvailable',(coalesce(r.balance,0)-coalesce(r.held,0))::text,
+        'trialSettled',coalesce(t.balance,0)::text,'trialHeld',(coalesce(t.held,0)-coalesce(n.protected,0))::text,
+        'trialProtected',coalesce(n.protected,0)::text,'trialAvailable',(coalesce(t.balance,0)-coalesce(t.held,0))::text)
+    FROM (SELECT who AS subject) a LEFT JOIN webos_ledger.wallets r ON r.id='regular:'||a.subject
+    LEFT JOIN webos_ledger.wallets t ON t.id='trial:'||a.subject LEFT JOIN webos_ledger.renewal_reserve n ON n.subject=a.subject
+$$;
+
+CREATE FUNCTION webos_accounting.forecast_open(wanted uuid,deadline date) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+DECLARE who text:=webos_files.require_app_project('accounting/1-json-1','read'); track webos_accounting.cash_forecast;
+    today date:=(statement_timestamp() AT TIME ZONE 'UTC')::date; payer text; wallet jsonb; planned jsonb;
+    basis jsonb; cash jsonb; rows jsonb; totals jsonb; labels jsonb; notes jsonb; wallet_access boolean;
+BEGIN
+    SELECT * INTO track FROM webos_accounting.cash_forecast WHERE id=wanted;
+    IF NOT FOUND OR NOT webos_accounting.forecast_scope(track.business,track.scope,who) THEN
+        RAISE EXCEPTION 'This cash forecast is unavailable to your account' USING ERRCODE='42501'; END IF;
+    IF deadline IS NULL OR deadline<today OR deadline>today+366 THEN
+        RAISE EXCEPTION 'Choose a forecast date from today through the next year' USING ERRCODE='22023'; END IF;
+    PERFORM pg_advisory_xact_lock_shared(4831,0);
+    IF EXISTS(SELECT FROM webos_accounting.cash_forecast_source src JOIN webos_exchange.file_revision r ON r.revision=src.original
+        LEFT JOIN webos_files.current_app_project f ON (f.subject,f.id)=(r.owner_subject,src.item)
+        WHERE src.forecast=wanted AND (f.id IS NULL OR split_part(f.codec,'/',1)<>src.kind
+          OR NOT webos_accounting.forecast_usable_source(f.subject,f.id,src.local_book,track.business,track.scope)
+          OR (src.kind='accounting' AND NOT EXISTS(SELECT FROM webos_accounting.snapshot a
+                JOIN webos_accounting.book b USING(snapshot) WHERE (a.owner_subject,a.item,a.ordinal,b.local_id)=
+                (f.subject,f.id,f.ordinal,src.local_book))))) THEN
+        RAISE EXCEPTION 'One of the forecast source books is no longer available in this scope' USING ERRCODE='WF409'; END IF;
+
+    payer:='party:'||track.business;
+    wallet_access:=webos_business.owns(track.business,who) OR webos_business.allowed(track.business,track.business,who,'pay')
+        OR webos_business.allowed(track.business,track.business,who,'bookkeep');
+    SELECT jsonb_build_object('company',b.name,'location',s.name) INTO labels FROM webos_business.scope s
+        JOIN webos_teams.business b ON b.id=s.business WHERE (s.business,s.id)=(track.business,track.scope);
+
+    WITH originals AS MATERIALIZED (
+        SELECT src.kind,src.item,src.local_book,f AS project,f.ordinal AS version,r.token AS pinned
+        FROM webos_accounting.cash_forecast_source src JOIN webos_exchange.revision_info r ON r.revision=src.original
+        JOIN webos_files.current_app_project f ON (f.subject,f.id)=(r.subject,src.item) WHERE src.forecast=wanted
+    ), account_books AS MATERIALIZED (
+        SELECT o.item,o.version,b AS book FROM originals o JOIN webos_accounting.snapshot a
+          ON (a.owner_subject,a.item,a.ordinal)=((o.project).subject,o.item,o.version)
+        JOIN webos_accounting.book b ON (b.snapshot,b.local_id)=(a.snapshot,o.local_book) WHERE o.kind='accounting'
+    ), bank AS MATERIALIZED (
+        SELECT a.item,a.version,b.* FROM account_books a CROSS JOIN LATERAL webos_accounting.forecast_bank_rows(a.book,today) b
+    ), native_docs AS MATERIALIZED (
+        SELECT a.item,a.version,d.* FROM account_books a CROSS JOIN LATERAL webos_accounting.forecast_open_documents(a.book,today) d
+    ), issued AS MATERIALIZED (
+        SELECT o.item,o.version,i.* FROM originals o CROSS JOIN LATERAL webos_accounting.forecast_issued_invoices(
+            webos_invoice.read_native((o.project).subject,o.item,o.version),today) i WHERE o.kind='invoicing'
+    ), purchase_orders AS MATERIALIZED (
+        SELECT o.item,o.version,p.*,greatest(0,p.received-coalesce(invoiced.total,0)) AS unbilled
+        FROM originals o CROSS JOIN LATERAL webos_accounting.forecast_purchase_orders(
+            webos_inventory.read_native((o.project).subject,o.item,o.version)) p
+        LEFT JOIN LATERAL (SELECT sum(d.total) AS total FROM native_docs d
+            WHERE (d.kind,d.currency,d.reference)=('bill',p.currency,p.reference)) invoiced ON true
+        WHERE o.kind='inventory'
+    ), terms AS (
+        SELECT o.item,o.version,c.*,greatest(0,c.amount-coalesce(billed.total,0)-coalesce(estimate.total,0)) AS balance
+        FROM originals o JOIN webos_accounting.cash_forecast_contract link ON (link.forecast,link.item)=(wanted,o.item)
+        CROSS JOIN LATERAL webos_accounting.forecast_agreements(o.project) c
+        LEFT JOIN LATERAL (SELECT sum(d.total) AS total FROM native_docs d
+            WHERE (d.kind,d.currency,d.reference)=('bill',c.currency,c.agreement)) billed ON true
+        LEFT JOIN LATERAL (SELECT sum(p.unreceived+p.unbilled) AS total FROM purchase_orders p
+            WHERE (p.currency,p.reference)=(c.currency,c.agreement)) estimate ON true
+        WHERE (c.agreement,c.obligation)=(link.agreement,link.obligation) AND o.kind='contracts'
+    ), items AS MATERIALIZED (
+        SELECT d.item,d.version,d.id,d.reference,d.title,d.kind,d.currency,d.due,
+             CASE WHEN d.kind='bill' THEN -d.remaining ELSE d.remaining END AS change,
+             CASE WHEN d.kind='bill' THEN payer ELSE coalesce(d.customer,'Customer') END AS charged_to
+        FROM native_docs d WHERE d.kind='bill' OR NOT EXISTS(SELECT FROM issued i WHERE i.currency=d.currency
+             AND (i.id=d.reference OR i.title=d.title AND i.reference IS NOT NULL AND i.reference=d.reference))
+        UNION ALL SELECT i.item,i.version,i.id,i.reference,i.title,i.kind,i.currency,i.due,i.remaining,coalesce(i.customer,'Customer') FROM issued i
+        UNION ALL SELECT p.item,p.version,p.id,p.reference,p.title,part.kind,p.currency,p.due,-part.amount,payer
+             FROM purchase_orders p CROSS JOIN LATERAL (VALUES ('stock-on-order',p.unreceived),('stock-unbilled',p.unbilled)) part(kind,amount)
+        UNION ALL SELECT c.item,c.version,c.obligation,c.agreement,c.title||' · '||c.duty,'contract',c.currency,c.due,-c.balance,payer FROM terms c
+    ), summary AS (
+        SELECT m.currency,sum(m.operating) AS operating,sum(m.restricted) AS restricted,
+             sum(m.incoming) AS incoming,sum(m.outgoing) AS outgoing,sum(m.undated) AS undated
+        FROM (SELECT b.currency,CASE WHEN b.classification='operating' THEN b.amount ELSE 0 END AS operating,
+                CASE WHEN b.classification<>'operating' THEN b.amount ELSE 0 END AS restricted,0 AS incoming,0 AS outgoing,0 AS undated
+              FROM bank b
+              UNION ALL SELECT i.currency,0,0,CASE WHEN i.due IS NOT NULL THEN greatest(i.change,0) ELSE 0 END,
+                CASE WHEN i.due IS NOT NULL THEN greatest(-i.change,0) ELSE 0 END,
+                CASE WHEN i.due IS NULL THEN i.change ELSE 0 END FROM items i
+              WHERE i.change<>0 AND (i.due<=deadline OR i.due IS NULL)) m GROUP BY m.currency
+    )
+    SELECT
+      (SELECT coalesce(jsonb_agg(jsonb_build_object('revision',o.item::text||'.'||o.version,'connectedRevision',o.pinned,
+                    'title',(o.project).title,'kind',o.kind,'book',o.local_book) ORDER BY o.kind,o.item,o.local_book),'[]') FROM originals o),
+      (SELECT coalesce(jsonb_agg((to_jsonb(b)-ARRAY['item','version'])||jsonb_build_object(
+                    'revision',b.item::text||'.'||b.version,'amount',b.amount::text) ORDER BY b.currency,b.name),'[]') FROM bank b),
+      (SELECT coalesce(jsonb_agg((to_jsonb(i)-ARRAY['item','version','change'])||jsonb_build_object(
+                    'revision',i.item::text||'.'||i.version,'change',i.change::text) ORDER BY i.due NULLS LAST,i.kind,i.id),'[]')
+            FROM items i WHERE i.change<>0 AND (i.due<=deadline OR i.due IS NULL)),
+      (SELECT coalesce(jsonb_agg(jsonb_build_object('currency',s.currency,'opening',s.operating::text,'clientFunds',s.restricted::text,
+                   'incoming',s.incoming::text,'outgoing',s.outgoing::text,'undated',s.undated::text,
+                   'projected',(s.operating+s.incoming-s.outgoing)::text) ORDER BY s.currency),'[]') FROM summary s),
+      (SELECT coalesce(jsonb_agg(jsonb_build_object('reference',p.reference,'title',p.title,'currency',p.currency,
+                    'revision',p.item::text||'.'||p.version) ORDER BY p.title),'[]') FROM purchase_orders p WHERE p.due IS NULL AND p.unreceived+p.unbilled>0)
+    INTO basis,cash,rows,totals,notes;
+
+    WITH payments AS (SELECT * FROM webos_accounting.forecast_town_transfers(track.business,track.scope,deadline)),
+    available AS (SELECT CASE WHEN wallet_access THEN webos_accounting.forecast_wallet(payer) END AS wallet),
+    plan AS (SELECT jsonb_build_object('items',coalesce(jsonb_agg(to_jsonb(p)||jsonb_build_object('principal',p.principal::text,'fee',p.fee::text,
+                'payer',payer) ORDER BY p.due,p.id),'[]'),
+        'principal',coalesce(sum(p.principal),0)::text,'fees',coalesce(sum(p.fee),0)::text,
+        'debit',coalesce(sum(p.principal+p.fee),0)::text) AS summary FROM payments p)
+    SELECT a.wallet,(p.summary-'debit')||jsonb_build_object('projected',
+            ((a.wallet->>'regularAvailable')::numeric-(p.summary->>'debit')::numeric)::text)
+    INTO wallet,planned FROM available a CROSS JOIN plan p;
+
+    RETURN labels||jsonb_build_object('id',wanted,'title',track.title,'scope',track.scope,'payer',payer,'observedDay',today,
+        'observedAt',statement_timestamp(),'through',deadline,'sources',basis,'cash',cash,'items',rows,'totals',totals,
+        'wallet',wallet,'personalWallet',webos_accounting.forecast_wallet(who),'plannedTransfers',planned,'undatedOrders',notes);
+END $$;
+
+REVOKE ALL ON FUNCTION webos_accounting.forecast_day(text),
+    webos_accounting.forecast_bank_rows(webos_accounting.book,date),
+    webos_accounting.forecast_open_documents(webos_accounting.book,date),
+    webos_accounting.forecast_issued_invoices(jsonb,date),webos_accounting.forecast_purchase_orders(jsonb),
+    webos_accounting.forecast_town_transfers(uuid,uuid,date),webos_accounting.forecast_scope(uuid,uuid,text),
+    webos_accounting.forecast_usable_source(text,uuid,text,uuid,uuid),webos_accounting.forecast_agreements(webos_files.current_app_project),
+    webos_accounting.forecast_list(),webos_accounting.forecast_scopes(),webos_accounting.forecast_options(uuid,uuid),
+    webos_accounting.forecast_register(uuid,uuid,uuid,text,jsonb),webos_accounting.forecast_wallet(text),
+    webos_accounting.forecast_open(uuid,date) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_accounting.forecast_list(),webos_accounting.forecast_scopes(),
+    webos_accounting.forecast_options(uuid,uuid),webos_accounting.forecast_register(uuid,uuid,uuid,text,jsonb),
+    webos_accounting.forecast_open(uuid,date) TO webos_live_files;
+
+COMMIT;
