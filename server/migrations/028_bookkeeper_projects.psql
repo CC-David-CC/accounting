@@ -1,0 +1,39 @@
+BEGIN;
+
+CREATE VIEW webos_accounting.native_editions AS
+    SELECT owner_subject,item,ordinal,native_id AS document_key FROM webos_accounting.snapshot;
+INSERT INTO webos_teams.document_format
+    VALUES('accounting','.accountingbook','webos_accounting.native_editions'::regclass);
+INSERT INTO webos_teams.command VALUES('accounting','accounting.read-project'),('accounting','accounting.edit-project');
+
+CREATE FUNCTION webos_accounting.check_bookkeeper_grant() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    IF NEW.command IN ('accounting.read-project','accounting.edit-project') THEN
+        PERFORM FROM webos_business.appointment a
+         WHERE (a.business,a.scope,a.person,a.duty)=(NEW.business,NEW.business,NEW.subject,'bookkeep')
+           AND a.until_at IS NULL FOR SHARE;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Give the account a whole-business bookkeeping appointment first' USING ERRCODE='42501'; END IF;
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER accounting_bookkeeper_grant BEFORE INSERT OR UPDATE ON webos_teams.project_grant
+FOR EACH ROW EXECUTE FUNCTION webos_accounting.check_bookkeeper_grant();
+
+CREATE FUNCTION webos_accounting.end_bookkeeper_grants() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    IF OLD.until_at IS NULL AND NEW.until_at IS NOT NULL AND NEW.scope=NEW.business AND NEW.duty='bookkeep'
+       AND NOT webos_business.allowed(NEW.business,NEW.business,NEW.person,'bookkeep') THEN
+        DELETE FROM webos_teams.project_grant
+         WHERE business=NEW.business AND subject=NEW.person AND command IN ('accounting.read-project','accounting.edit-project');
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER accounting_end_bookkeeper AFTER UPDATE OF until_at ON webos_business.appointment
+FOR EACH ROW EXECUTE FUNCTION webos_accounting.end_bookkeeper_grants();
+
+REVOKE ALL ON FUNCTION webos_accounting.check_bookkeeper_grant(),webos_accounting.end_bookkeeper_grants() FROM PUBLIC;
+
+COMMIT;

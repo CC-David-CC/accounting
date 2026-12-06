@@ -4,5 +4,6 @@
   "entry": "index.mjs",
   "extension": ".accountingbook",
   "schema": "accounting/1",
-  "scopedStorage": true
+  "scopedStorage": true,
+  "teamProjects": true
 }

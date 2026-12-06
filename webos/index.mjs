@@ -54,6 +54,8 @@ export function mount(host) {
       installOutsideExchange(studio,context,controller.signal,manifest.id);
       const {installRestrictedGrants} = await import('./restricted-grants.mjs');
       installRestrictedGrants(studio,context,controller.signal,manifest.id);
+      const {installTeamProjects} = await import('./team-projects.mjs');
+      await installTeamProjects(studio,context,controller.signal,manifest);
     }).catch(error => {
       if (!controller.signal.aborted && ![403,404].includes(error.status))
         console.warn('Procurement tenders unavailable.',error.message);

@@ -16,6 +16,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from webos_storage.policy import Denied, exact, integer, parts
+from webos_storage.team_projects import TEAM_CATALOG_FIELDS, dispatch_project
 
 
 MAX_PROJECT_BYTES = 32 * 1024 * 1024
@@ -706,6 +707,11 @@ def dispatch(store, principal, request):
     op = request.get('operation')
     if request.get('resource') != 'accounting':
         raise Denied('Unknown Accounting operation')
+    if op == 'team-list' or op in TEAM_CATALOG_FIELDS:
+        try:
+            return dispatch_project(store, principal, request, app='accounting', catalog_projects=True)
+        except psycopg.errors.InsufficientPrivilege as error:
+            raise web.HTTPForbidden(text=error.diag.message_primary) from error
     if op in PROJECT_FIELDS:
         return project_request(store, principal, request)
     if op in BUDGET_FIELDS:
