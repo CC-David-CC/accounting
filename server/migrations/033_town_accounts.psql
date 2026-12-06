@@ -45,7 +45,7 @@ LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
         JOIN webos_accounting.budget_contract k ON k.id=c.contract JOIN webos_exchange.revision_info source ON source.revision=k.source
         WHERE c.budget=b.id AND (a.authorized_at AT TIME ZONE 'UTC')::date<=cutoff
     ), postings AS (
-        SELECT p.line,p.commitment,p.principal,p.fee,p.posted_on,p.source_reference,p.journal,p.verified_by,
+        SELECT p.line,p.commitment,p.principal,p.fee,p.posted_on,p.source_reference,p.journal,p.verified_by,p.operation,
                f.subject,f.id,f.ordinal,f.token,f.digest,CASE WHEN o.seq IS NOT NULL THEN webos_ledger.receipt(o) END AS receipt
         FROM webos_accounting.budget_posting p JOIN lines l ON l.id=p.line
         LEFT JOIN webos_exchange.revision_info f ON f.revision=p.accepted
@@ -61,7 +61,7 @@ LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
                sum(principal) FILTER (WHERE commitment IS NOT NULL) AS spending,sum(fee) AS fee
         FROM postings GROUP BY line
     ), assessment_receipts AS (
-        SELECT a.id AS assessment,p.id AS allocation,bill.number,p.principal,received.day,bill.issued,
+        SELECT a.id AS assessment,p.id AS allocation,bill.number,p.principal,received.day,bill.issued,o.seq AS operation,
                d.owner_subject,d.item,d.ordinal,j.event,webos_ledger.receipt(o) AS receipt
         FROM webos_invoice.assessment a
         JOIN webos_invoice.assessment_bill bill ON bill.assessment=a.id
@@ -73,7 +73,7 @@ LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
         WHERE a.business=b.business AND received.day BETWEEN b.starts AND cutoff
     ), assessment_refunds AS (
         SELECT a.id AS assessment,c.id AS claim,bill.number,o.amount AS principal,o.transfer_fee AS fee,
-               (to_timestamp(o.finished_at) AT TIME ZONE 'UTC')::date AS day,r.edition,
+               (to_timestamp(o.finished_at) AT TIME ZONE 'UTC')::date AS day,r.edition,o.seq AS operation,
                journal.edition AS accounts,journal.correcting_entry,webos_ledger.receipt(o) AS receipt
         FROM webos_invoice.assessment a JOIN webos_invoice.assessment_bill bill ON bill.assessment=a.id
         JOIN webos_invoice.cc_allocation p ON (p.owner_subject,p.item,p.invoice)=(bill.collector,bill.item,bill.invoice)
@@ -82,23 +82,41 @@ LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
         JOIN webos_ledger.operations o ON o.seq=r.operation AND o.status='posted'
         LEFT JOIN webos_invoice.refund_book journal ON (journal.claim,journal.party)=(r.claim,'merchant')
         WHERE a.business=b.business AND (to_timestamp(o.finished_at) AT TIME ZONE 'UTC')::date BETWEEN b.starts AND cutoff
+    ), wallet_entries AS (
+        SELECT o.seq AS operation,m.id,(to_timestamp(o.finished_at) AT TIME ZONE 'UTC')::date AS day,
+            CASE WHEN m.destination='regular:party:'||b.business THEN m.amount ELSE -m.amount END AS delta,
+            CASE WHEN o.kind='transfer' AND m.destination='treasury' THEN m.amount ELSE 0 END AS fee,
+            m.source,m.destination,webos_ledger.receipt(o) AS receipt
+        FROM webos_ledger.movements m JOIN webos_ledger.operations o ON o.seq=m.operation AND o.status='posted'
+        WHERE (m.source='regular:party:'||b.business OR m.destination='regular:party:'||b.business)
+          AND o.finished_at<extract(epoch FROM (cutoff+1)::timestamp AT TIME ZONE 'UTC')
+    ), other_wallet_entries AS (
+        SELECT w.* FROM wallet_entries w WHERE w.day>=b.starts
+            AND NOT EXISTS(SELECT FROM postings p WHERE p.operation=w.operation)
+            AND NOT EXISTS(SELECT FROM assessment_receipts r WHERE r.operation=w.operation)
+            AND NOT EXISTS(SELECT FROM assessment_refunds r WHERE r.operation=w.operation)
     ), figures AS (
         SELECT l.currency,sum(l.ceiling) AS appropriation,0::numeric AS revenue,0::numeric AS returned,
             coalesce(sum(p.grant_received),0) AS grants,coalesce(sum(p.spending),0) AS spending,coalesce(sum(p.fee),0) AS fees,
             coalesce(sum(c.principal),0) AS commitments,coalesce(sum(c.fee),0) AS committed_fees,
             coalesce(sum(coalesce(p.grant_received,0)-coalesce(p.spending,0)-coalesce(p.fee,0))
                 FILTER (WHERE l.grant_contract IS NOT NULL),0) AS restricted,
-            coalesce(sum(coalesce(c.principal,0)+coalesce(c.fee,0)) FILTER (WHERE l.grant_contract IS NOT NULL),0) AS restricted_due
+            coalesce(sum(coalesce(c.principal,0)+coalesce(c.fee,0)) FILTER (WHERE l.grant_contract IS NOT NULL),0) AS restricted_due,
+            0::numeric AS other_credits,0::numeric AS other_payments
         FROM lines l LEFT JOIN remaining_by_line c ON c.line=l.id LEFT JOIN posted_by_line p ON p.line=l.id GROUP BY l.currency
         UNION ALL
-        SELECT 'CC',0,sum(principal),0,0,0,0,0,0,0,0 FROM assessment_receipts HAVING count(*)>0
+        SELECT 'CC',0,sum(principal),0,0,0,0,0,0,0,0,0,0 FROM assessment_receipts HAVING count(*)>0
         UNION ALL
-        SELECT 'CC',0,0,sum(principal),0,0,sum(fee),0,0,0,0 FROM assessment_refunds HAVING count(*)>0
+        SELECT 'CC',0,0,sum(principal),0,0,sum(fee),0,0,0,0,0,0 FROM assessment_refunds HAVING count(*)>0
+        UNION ALL
+        SELECT 'CC',0,0,0,0,0,sum(fee),0,0,0,0,coalesce(sum(delta) FILTER(WHERE delta>0),0),
+            coalesce(sum(-delta-fee) FILTER(WHERE delta<0),0) FROM other_wallet_entries HAVING count(*)>0
     ), totals AS (
         SELECT currency,sum(appropriation)::text AS appropriation,sum(revenue)::text AS "assessmentRevenue",
             sum(returned)::text AS "assessmentRefunds",sum(grants)::text AS "restrictedRevenue",sum(spending)::text AS spending,
             sum(fees)::text AS "transferFees",sum(commitments)::text AS commitments,sum(committed_fees)::text AS "committedFees",
-            sum(restricted)::text AS "restrictedBalance",sum(restricted_due)::text AS "restrictedCommitted"
+            sum(restricted)::text AS "restrictedBalance",sum(restricted_due)::text AS "restrictedCommitted",
+            sum(other_credits)::text AS "otherWalletCredits",sum(other_payments)::text AS "otherWalletPayments"
         FROM figures GROUP BY currency
     ), file_ids AS (
         SELECT subject,item,ordinal,'accountingbook' AS extension FROM (
@@ -112,7 +130,9 @@ LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
     )
     SELECT jsonb_build_object(
         'public',jsonb_build_object('town',t.name,'starts',b.starts,'through',cutoff,
-            'totals',coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY currency) FROM totals x),'[]')),
+            'totals',coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY currency) FROM totals x),'[]'),
+            'wallet',(SELECT jsonb_build_object('opening',coalesce(sum(delta) FILTER (WHERE day<b.starts),0)::text,
+                       'closing',coalesce(sum(delta),0)::text) FROM wallet_entries)),
         'evidence',jsonb_build_object('adoption',to_jsonb(a),'budget',b.id,'budgetTitle',b.title,
             'appropriations',coalesce((SELECT jsonb_agg(to_jsonb(x)-ARRAY['book','cash_account','restriction_account','expense_account','budget']
                 ORDER BY id) FROM lines x),'[]'),
@@ -120,6 +140,7 @@ LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
             'postings',coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY posted_on,source_reference,line) FROM postings x),'[]'),
             'assessmentReceipts',coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY day,allocation) FROM assessment_receipts x),'[]'),
             'assessmentRefunds',coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY day,claim) FROM assessment_refunds x),'[]'),
+            'otherWalletEntries',coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY day,operation,id) FROM other_wallet_entries x),'[]'),
             'files',coalesce((SELECT jsonb_agg(to_jsonb(x)||jsonb_build_object('sha256',r.digest) ORDER BY x.item,x.ordinal,x.extension)
                 FROM file_ids x JOIN webos_files.revision r ON (r.subject,r.id,r.ordinal)=(x.subject,x.item,x.ordinal)),'[]')))
     FROM adoption a JOIN webos_teams.business t ON t.id=b.business
@@ -150,7 +171,7 @@ BEGIN
         IF NOT FOUND THEN RETURN NULL; END IF;
     END IF;
     RETURN (WITH page AS (
-        SELECT s.id,s.issued_at,s.figures- 'totals' AS entry,
+        SELECT s.id,s.issued_at,s.figures-ARRAY['totals','wallet'] AS entry,
                row_number() OVER (ORDER BY s.issued_at DESC,s.id DESC) AS pos
         FROM webos_accounting.town_accounts_statement s
         WHERE page_after IS NULL OR (s.issued_at,s.id)<(anchor.issued_at,anchor.id)
