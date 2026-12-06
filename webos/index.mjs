@@ -58,6 +58,8 @@ export function mount(host) {
       installIntercompanyReports(studio,context,controller.signal);
       const {installCashForecast} = await import('./cash-forecast.mjs');
       installCashForecast(studio,context,controller.signal);
+      const {installRegionalConsolidation} = await import('./regional-consolidation.mjs');
+      installRegionalConsolidation(studio,context,controller.signal);
       const {installTeamProjects} = await import('./team-projects.mjs');
       await installTeamProjects(studio,context,controller.signal,manifest);
     }).catch(error => {

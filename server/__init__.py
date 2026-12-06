@@ -173,6 +173,14 @@ FORECAST_FIELDS = {
     'forecast-plan-payment': ('id', 'payment', 'title', 'due', 'recipientType', 'recipient', 'principal'),
     'forecast-cancel-payment': ('id', 'payment'),
 }
+REGIONAL_FIELDS = {
+    'regional-dashboard': (),
+    'regional-options': ('business', 'scope'),
+    'regional-local-open': ('id',),
+    'regional-group-open': ('id',),
+    'regional-issue-local': ('id', 'business', 'scope', 'title', 'starts', 'through', 'accounting', 'inventory'),
+    'regional-issue-group': ('id', 'title', 'currency', 'locals', 'rates', 'trades'),
+}
 LOAN_MAX_CC = 90_071_992_547_409
 
 
@@ -783,6 +791,61 @@ def forecast_request(store, principal, request):
     return {'id': str(result)} if operation == 'forecast-register' else result
 
 
+def regional_source(value, inventory=False):
+    if value is None and inventory:
+        return None
+    if not isinstance(value, dict):
+        raise Denied('Choose an accepted project revision')
+    exact(value, ('project', 'revision') if inventory else ('project', 'revision', 'book'))
+    project = identifier(value['project'])
+    source = dict(project=project, revision=project_revision(project, value['revision']))
+    if not inventory:
+        source['book'] = tender_text(value['book'], 160)
+    return Jsonb(source)
+
+
+def regional_ids(value, minimum, maximum):
+    if not isinstance(value, list) or not minimum <= len(value) <= maximum:
+        raise Denied('Choose reports for the consolidation')
+    return [UUID(identifier(item)) for item in value]
+
+
+def regional_request(store, principal, request):
+    if principal.kind != 'registered':
+        raise Denied('Sign in for regional reporting')
+    operation = request['operation']
+    fields = REGIONAL_FIELDS[operation]
+    exact(request, ('resource', 'operation', *fields))
+    if operation == 'regional-dashboard':
+        values = ()
+    elif operation == 'regional-issue-local':
+        values = (*(UUID(identifier(request[key])) for key in ('id', 'business', 'scope')),
+                  tender_text(request['title'], 120), external_fx_day(request['starts']),
+                  external_fx_day(request['through']), regional_source(request['accounting']),
+                  regional_source(request['inventory'], inventory=True))
+    elif operation == 'regional-issue-group':
+        values = (UUID(identifier(request['id'])), tender_text(request['title'], 120),
+                  tender_text(request['currency'], 3), regional_ids(request['locals'], 2, 24),
+                  regional_ids(request['rates'], 0, 24), regional_ids(request['trades'], 0, 48))
+    else:
+        values = tuple(UUID(identifier(request[field])) for field in fields)
+    transaction = store.mutation if operation.startswith('regional-issue-') else store.tree
+    command = operation.replace('-', '_')
+    placeholders = ','.join('%s' for _ in fields)
+    with transaction(principal) as db:
+        try:
+            result, = db.execute(f'SELECT webos_accounting.{command}({placeholders})', values).fetchone()
+        except psycopg.errors.InsufficientPrivilege as error:
+            raise web.HTTPForbidden(text=error.diag.message_primary) from error
+        except psycopg.errors.InvalidParameterValue as error:
+            raise web.HTTPBadRequest(text=error.diag.message_primary) from error
+        except psycopg.Error as error:
+            if error.sqlstate == 'WF409':
+                raise web.HTTPConflict(text=error.diag.message_primary) from error
+            raise
+    return result
+
+
 def project_request(store, principal, request):
     op = request['operation']
     exact(request, ('resource', 'operation', *PROJECT_FIELDS[op]))
@@ -849,6 +912,8 @@ def dispatch(store, principal, request):
         return intercompany_request(store, principal, request)
     if op in FORECAST_FIELDS:
         return forecast_request(store, principal, request)
+    if op in REGIONAL_FIELDS:
+        return regional_request(store, principal, request)
     if op not in ('undo-statement', 'undo-app-statement'):
         raise Denied('Unknown Accounting operation')
     catalog = op == 'undo-app-statement'

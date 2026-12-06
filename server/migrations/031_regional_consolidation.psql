@@ -1,0 +1,447 @@
+BEGIN;
+
+CREATE TABLE webos_accounting.regional_local_statement (
+    id uuid PRIMARY KEY,
+    business uuid NOT NULL,
+    scope uuid NOT NULL,
+    issued_by text NOT NULL REFERENCES webos_identity.subject,
+    accounting_revision bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    accounting_book text NOT NULL,
+    inventory_revision bigint REFERENCES webos_exchange.file_revision,
+    starts date NOT NULL,
+    through date NOT NULL CHECK(through>=starts),
+    issued_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    body jsonb NOT NULL,
+    FOREIGN KEY(business,scope) REFERENCES webos_business.scope
+);
+CREATE TABLE webos_accounting.regional_group_statement (
+    id uuid PRIMARY KEY,
+    issued_by text NOT NULL REFERENCES webos_identity.subject,
+    issued_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    body jsonb NOT NULL
+);
+CREATE TABLE webos_accounting.regional_group_local (
+    report uuid REFERENCES webos_accounting.regional_group_statement,
+    local uuid REFERENCES webos_accounting.regional_local_statement,
+    PRIMARY KEY(report,local)
+);
+CREATE TABLE webos_accounting.regional_group_rate (
+    report uuid REFERENCES webos_accounting.regional_group_statement,
+    rate uuid REFERENCES webos_accounting.external_fx_rate,
+    PRIMARY KEY(report,rate)
+);
+CREATE TABLE webos_accounting.regional_group_trade (
+    report uuid REFERENCES webos_accounting.regional_group_statement,
+    elimination uuid REFERENCES webos_accounting.intercompany_statement,
+    PRIMARY KEY(report,elimination)
+);
+ALTER TABLE webos_accounting.regional_local_statement ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.regional_group_statement ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.regional_group_local ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.regional_group_rate ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_accounting.regional_group_trade ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_accounting.regional_book_totals(book_id bigint, starts date, cutoff date) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH chart AS (
+        SELECT id,CASE WHEN fields->>'role'='inventory' THEN 'inventoryAsset'
+                       ELSE fields->>'type' END AS kind
+        FROM webos_accounting.record WHERE (book,collection)=(book_id,'accounts')
+    ), posted AS MATERIALIZED (
+        SELECT t.id,t.fields->>'type' AS kind,webos_accounting.forecast_day(t.fields->>'date') AS day
+        FROM webos_accounting.record t WHERE (t.book,t.collection)=(book_id,'txns')
+        AND t.fields->>'deletedAt' IS NULL AND t.fields->'voided' IS DISTINCT FROM 'true'::jsonb
+    ), movements AS (
+        SELECT c.kind,t.day,coalesce(l.debit,0)-coalesce(l.credit,0) AS debit
+        FROM posted t JOIN webos_accounting.journal_line l ON (l.book,l.txn)=(book_id,t.id)
+        JOIN chart c ON c.id=l.account WHERE t.kind='journal'
+        UNION ALL
+        SELECT c.kind,t.day,webos_accounting.statement_movement(book_id,t.id,c.id)
+        FROM chart c CROSS JOIN posted t WHERE t.kind NOT IN ('journal','estimate','purchaseOrder') AND t.day<=cutoff
+        AND (c.kind IN ('bank','ar','ap','inventoryAsset') OR t.day>=starts)
+    ), amounts AS (
+        SELECT kind,sum(debit) AS debit FROM movements
+        WHERE day<=cutoff AND (kind IN ('bank','ar','ap','inventoryAsset') OR day>=starts)
+        AND kind IN ('bank','ar','ap','inventoryAsset','income','otherIncome','cogs','expense','otherExpense')
+        GROUP BY kind
+    )
+    SELECT jsonb_object_agg(m.metric,coalesce((a.debit*m.sign)::text,'0')) FROM
+      (VALUES ('cash','bank',1),('receivable','ar',1),('payable','ap',-1),('inventoryAsset','inventoryAsset',1),
+       ('revenue','income',-1),('otherIncome','otherIncome',-1),('costOfSales','cogs',1),
+       ('expenses','expense',1),('otherExpenses','otherExpense',1)) m(metric,kind,sign)
+      LEFT JOIN amounts a USING(kind)
+$$;
+
+CREATE FUNCTION webos_accounting.regional_inventory(original webos_files.current_app_project) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH saved AS MATERIALIZED (
+        SELECT webos_inventory.read_native(original.subject,original.id,original.ordinal)#>'{backup,data}' AS data
+    ), bins AS (
+        SELECT l.entry->>'id' AS id,l.entry->>'name' AS name FROM saved,
+            jsonb_array_elements(saved.data->'locations') l(entry)
+    ), stock AS (
+        SELECT p.entry->>'id' AS id,p.entry->>'name' AS item,p.entry->>'sku' AS sku,p.entry->>'unit' AS unit,
+               s.bin,coalesce(b.name,s.bin) AS location,s.qty::numeric AS quantity,
+               round(s.qty::numeric*coalesce((p.entry->>'cost')::numeric,0)*100) AS value
+        FROM saved CROSS JOIN LATERAL jsonb_array_elements(saved.data->'products') p(entry)
+        CROSS JOIN LATERAL jsonb_each_text(coalesce(nullif(p.entry->'stock','null'),'{}')) s(bin,qty)
+        LEFT JOIN bins b ON b.id=s.bin WHERE s.qty::numeric<>0
+    )
+    SELECT jsonb_build_object('currency',saved.data#>>'{settings,currency}',
+        'items',coalesce((SELECT jsonb_agg(jsonb_build_object('item',item,'sku',sku,
+            'location',location,'unit',unit,'quantity',trim_scale(quantity)::text,'value',value::text)
+            ORDER BY item,stock.id,bin) FROM stock),'[]'),
+        'stockValue',coalesce((SELECT sum(value)::text FROM stock),'0')) FROM saved
+$$;
+
+CREATE FUNCTION webos_accounting.regional_local_open(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.require_app_project('accounting/1-json-1','read');
+    r webos_accounting.regional_local_statement;
+BEGIN
+    SELECT * INTO r FROM webos_accounting.regional_local_statement WHERE id=wanted;
+    IF NOT FOUND OR NOT webos_accounting.forecast_scope(r.business,r.scope,who) THEN
+        RAISE EXCEPTION 'This regional report is unavailable to your account' USING ERRCODE='42501'; END IF;
+    RETURN r.body;
+END $$;
+
+CREATE FUNCTION webos_accounting.regional_group_access(wanted uuid,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT EXISTS(SELECT FROM webos_accounting.regional_group_local a WHERE a.report=wanted)
+       AND NOT EXISTS(SELECT FROM webos_accounting.regional_group_local a
+           JOIN webos_accounting.regional_local_statement l ON l.id=a.local
+           WHERE a.report=wanted AND NOT webos_business.owns(l.business,who))
+$$;
+
+CREATE FUNCTION webos_accounting.regional_group_open(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.require_app_project('accounting/1-json-1','read');
+BEGIN
+    IF NOT webos_accounting.regional_group_access(wanted,who) THEN
+        RAISE EXCEPTION 'This group report is unavailable to your account' USING ERRCODE='42501'; END IF;
+    RETURN (SELECT r.body FROM webos_accounting.regional_group_statement r WHERE id=wanted);
+END $$;
+
+CREATE FUNCTION webos_accounting.regional_rates(who text)
+RETURNS TABLE(id uuid,base text,counter text,quote numeric,basis text,observed date,source text,digest text,signed_at timestamptz)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT r.id,p.sent_currency,p.received_currency,r.counter_per_base,r.basis,r.observed_on,
+           project.token,s.digest,r.signed_at
+    FROM webos_accounting.external_fx_rate r JOIN webos_accounting.external_fx_case c ON c.id=r.exchange
+    JOIN webos_accounting.external_fx_receipt p ON p.exchange=c.id
+    JOIN webos_accounting.external_fx_report s ON s.rate=r.id
+    JOIN webos_exchange.revision_info project ON project.revision=s.origin
+    WHERE webos_accounting.external_fx_role(c,who)='owner'
+$$;
+
+CREATE FUNCTION webos_accounting.regional_dashboard() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.require_app_project('accounting/1-json-1','read');
+BEGIN
+    RETURN jsonb_build_object('scopes',webos_accounting.forecast_scopes(),
+      'locals',coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY x.issued_at DESC,x.id) FROM (
+          SELECT l.id,l.business,l.scope,l.starts,l.through,l.issued_at,l.body->>'title' AS title,
+              l.body#>>'{accounting,currency}' AS currency,webos_business.owns(l.business,who) AS "groupEligible"
+          FROM webos_accounting.regional_local_statement l
+          WHERE webos_accounting.forecast_scope(l.business,l.scope,who) ORDER BY l.issued_at DESC,l.id LIMIT 150) x),'[]'),
+      'groups',coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY x.issued_at DESC,x.id) FROM (
+           SELECT g.id,g.issued_at,g.body->>'title' AS title,g.body->>'through' AS through
+           FROM webos_accounting.regional_group_statement g WHERE webos_accounting.regional_group_access(g.id,who)
+           ORDER BY g.issued_at DESC,g.id LIMIT 100) x),'[]'),
+      'rates',coalesce((SELECT jsonb_agg(to_jsonb(r)||jsonb_build_object('quote',trim_scale(r.quote)::text)
+                   ORDER BY r.observed DESC,r.signed_at DESC,r.id)
+                   FROM (SELECT * FROM webos_accounting.regional_rates(who)
+                        ORDER BY observed DESC,signed_at DESC,id LIMIT 100) r),'[]'),
+      'trades',webos_accounting.intercompany_list()->'reports');
+END $$;
+
+CREATE FUNCTION webos_accounting.regional_options(team uuid,scope_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.require_app_project('accounting/1-json-1','read');
+BEGIN
+    IF NOT webos_accounting.forecast_scope(team,scope_id,who) OR NOT EXISTS(SELECT FROM webos_business.scope s
+       WHERE (s.business,s.id)=(team,scope_id)) THEN
+        RAISE EXCEPTION 'This regional scope is unavailable to your account' USING ERRCODE='42501'; END IF;
+    RETURN coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY x.kind,x.title,x.id,x.ordinal DESC,x.book) FROM (
+        SELECT f.id,f.title,r.ordinal,f.id::text||'.'||r.ordinal AS revision,split_part(f.codec,'/',1) AS kind,
+            (r.accepted_at AT TIME ZONE 'UTC')::date AS accepted,coalesce(b.local_id,'') AS book,
+            coalesce(b.profile->>'name',b.backup_header#>>'{settings,company,name}') AS book_name,
+            b.backup_header#>>'{settings,currency}' AS currency
+        FROM webos_files.current_app_project f JOIN webos_files.revision r ON (r.subject,r.id,r.codec)=(f.subject,f.id,f.codec)
+        LEFT JOIN webos_accounting.snapshot a ON (a.owner_subject,a.item,a.ordinal)=(r.subject,r.id,r.ordinal) AND f.codec='accounting/1-json-1'
+        LEFT JOIN webos_accounting.book b ON b.snapshot=a.snapshot
+        WHERE f.subject=who AND f.codec IN ('accounting/1-json-1','inventory/1-json-1')
+            AND (f.codec<>'accounting/1-json-1' OR b.book IS NOT NULL)
+            AND webos_files.app_available_to(split_part(f.codec,'/',1),who)
+            AND webos_accounting.forecast_usable_source(who,f.id,coalesce(b.local_id,''),team,scope_id)
+        ORDER BY r.accepted_at DESC,f.id,b.local_id LIMIT 250) x),'[]');
+END $$;
+
+CREATE FUNCTION webos_accounting.regional_issue_local(wanted uuid,team uuid,scope_id uuid,caption text,starts date,cutoff date,
+    accounting_ref jsonb,inventory_ref jsonb) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.require_app_project('accounting/1-json-1','replace');
+    prior webos_accounting.regional_local_statement; company text; location text;
+    doc webos_files.current_app_project; inv webos_files.current_app_project; ledger webos_accounting.book;
+    inventory jsonb; currency text; body jsonb; accepted date;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4832,0);
+    IF NOT webos_accounting.forecast_scope(team,scope_id,who) THEN
+        RAISE EXCEPTION 'This regional scope is unavailable to your account' USING ERRCODE='42501'; END IF;
+    SELECT b.name,s.name INTO company,location FROM webos_business.scope s JOIN webos_teams.business b ON b.id=s.business
+        WHERE (s.business,s.id)=(team,scope_id);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose an existing regional scope' USING ERRCODE='22023'; END IF;
+    IF starts>cutoff OR cutoff>(statement_timestamp() AT TIME ZONE 'UTC')::date THEN
+        RAISE EXCEPTION 'Choose an ordered reporting period through today' USING ERRCODE='22023'; END IF;
+
+    SELECT * INTO prior FROM webos_accounting.regional_local_statement WHERE id=wanted;
+    IF FOUND THEN
+        IF (prior.issued_by,prior.business,prior.scope,prior.starts,prior.through,prior.body->>'title',
+             prior.body->'accountingRef',prior.body->'inventoryRef')
+            IS DISTINCT FROM (who,team,scope_id,starts,cutoff,caption,accounting_ref,coalesce(inventory_ref,'null'::jsonb)) THEN
+            RAISE EXCEPTION 'This local reference already has other terms' USING ERRCODE='WF409'; END IF;
+        RETURN prior.body;
+    END IF;
+
+    SELECT f.* INTO doc FROM webos_files.current_app_project f
+      WHERE (f.subject,f.id,f.codec)=(who,(accounting_ref->>'project')::uuid,'accounting/1-json-1')
+        AND webos_accounting.forecast_usable_source(who,f.id,accounting_ref->>'book',team,scope_id);
+    SELECT r.ordinal INTO doc.ordinal FROM webos_files.revision r
+      WHERE (r.subject,r.id,r.codec)=(doc.subject,doc.id,doc.codec) AND accounting_ref->>'revision'=r.id||'.'||r.ordinal;
+    SELECT b.* INTO ledger FROM webos_accounting.book b JOIN webos_accounting.snapshot s USING(snapshot)
+      WHERE (s.owner_subject,s.item,s.ordinal,b.local_id)=(doc.subject,doc.id,doc.ordinal,accounting_ref->>'book');
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose an accepted Accounting book edition belonging to this scope' USING ERRCODE='WF409'; END IF;
+    currency:=ledger.backup_header#>>'{settings,currency}';
+    IF currency IS NULL OR currency!~'^[A-Z]{3}$' THEN
+        RAISE EXCEPTION 'The Accounting book needs a reporting currency' USING ERRCODE='WF409'; END IF;
+
+    IF inventory_ref IS NOT NULL THEN
+        SELECT f.* INTO inv FROM webos_files.current_app_project f
+          WHERE (f.subject,f.id,f.codec)=(who,(inventory_ref->>'project')::uuid,'inventory/1-json-1')
+            AND webos_files.app_available_to('inventory',who)
+            AND webos_accounting.forecast_usable_source(who,f.id,'',team,scope_id);
+        SELECT r.ordinal,(r.accepted_at AT TIME ZONE 'UTC')::date INTO inv.ordinal,accepted FROM webos_files.revision r
+          WHERE (r.subject,r.id,r.codec)=(inv.subject,inv.id,inv.codec) AND inventory_ref->>'revision'=r.id||'.'||r.ordinal;
+        IF NOT FOUND THEN RAISE EXCEPTION 'Choose an accepted Inventory edition belonging to this scope' USING ERRCODE='WF409'; END IF;
+        IF accepted<>cutoff THEN
+            RAISE EXCEPTION 'Inventory must be the accepted snapshot on the closing date' USING ERRCODE='WF409'; END IF;
+        inventory:=webos_accounting.regional_inventory(inv)||jsonb_build_object('title',inv.title,
+            'revision',inventory_ref->>'revision','acceptedOn',accepted);
+        IF coalesce(inventory->>'currency','')!~'^[A-Z]{3}$' THEN
+            RAISE EXCEPTION 'The Inventory book needs a reporting currency' USING ERRCODE='WF409'; END IF;
+    END IF;
+
+    body:=jsonb_build_object('id',wanted,'title',caption,'business',team,'company',company,'scope',scope_id,'location',location,
+        'starts',starts,'through',cutoff,'issuedAt',statement_timestamp(),'accountingRef',accounting_ref,'inventoryRef',inventory_ref,
+        'accounting',jsonb_build_object('title',doc.title,'revision',accounting_ref->>'revision','book',ledger.local_id,
+            'currency',currency,'amounts',webos_accounting.regional_book_totals(ledger.book,starts,cutoff)),
+        'inventory',inventory);
+    INSERT INTO webos_accounting.regional_local_statement(id,business,scope,issued_by,accounting_revision,
+        accounting_book,inventory_revision,starts,through,body)
+    VALUES(wanted,team,scope_id,who,webos_exchange.reference(who,doc.id,doc.ordinal),ledger.local_id,
+           CASE WHEN inv.id IS NOT NULL THEN webos_exchange.reference(who,inv.id,inv.ordinal) END,starts,cutoff,body);
+    RETURN body;
+END $$;
+CREATE FUNCTION webos_accounting.regional_issue_group(wanted uuid,caption text,denomination text,local_ids uuid[],
+    rate_ids uuid[],trade_ids uuid[]) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.require_app_project('accounting/1-json-1','replace');
+    prior webos_accounting.regional_group_statement; requested jsonb;
+    local_row webos_accounting.regional_local_statement; book webos_accounting.regional_local_statement;
+    source webos_accounting.intercompany_statement; trade_info webos_accounting.intercompany_trade;
+    begins date; cutoff date; base text; rate record; denominations text[]; currency_block jsonb;
+    native_rows jsonb; choices jsonb:='[]'; originals jsonb:='[]'; ownership jsonb; translated jsonb:='{}';
+    groups jsonb:='[]'; eliminations jsonb:='[]'; treated_trades uuid[]:='{}'; cost_journal jsonb;
+    cost_rows integer; inventory_book bigint; sales numeric;
+    left_open numeric; right_open numeric; treasury_fee numeric; body jsonb; report_id uuid;
+    verified_cost boolean; performance_pending boolean:=false; factor numeric;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4832,0);
+    SELECT jsonb_build_object('currency',denomination,
+        'locals',(SELECT jsonb_agg(id ORDER BY id) FROM unnest(local_ids) id),
+        'rates',coalesce((SELECT jsonb_agg(id ORDER BY id) FROM unnest(rate_ids) id),'[]'),
+        'trades',coalesce((SELECT jsonb_agg(id ORDER BY id) FROM unnest(trade_ids) id),'[]')) INTO requested;
+    SELECT * INTO prior FROM webos_accounting.regional_group_statement WHERE id=wanted;
+    IF FOUND THEN
+        IF NOT webos_accounting.regional_group_access(wanted,who) THEN
+            RAISE EXCEPTION 'This group report is unavailable to your account' USING ERRCODE='42501'; END IF;
+        IF (prior.issued_by,prior.body->>'title',prior.body->'request') IS DISTINCT FROM (who,caption,requested) THEN
+            RAISE EXCEPTION 'This group reference already has other terms' USING ERRCODE='WF409'; END IF;
+        RETURN prior.body;
+    END IF;
+
+    IF cardinality(local_ids) NOT BETWEEN 2 AND 24 OR cardinality(rate_ids)>24 OR cardinality(trade_ids)>48
+       OR denomination!~'^[A-Z]{3}$' OR (SELECT count(DISTINCT x) FROM unnest(local_ids) x)<>cardinality(local_ids)
+       OR (SELECT count(DISTINCT x) FROM unnest(rate_ids) x)<>cardinality(rate_ids)
+       OR (SELECT count(DISTINCT x) FROM unnest(trade_ids) x)<>cardinality(trade_ids) THEN
+        RAISE EXCEPTION 'Choose distinct reports, rates and trade matches' USING ERRCODE='22023'; END IF;
+    IF EXISTS (SELECT FROM unnest(local_ids) x(id)
+      LEFT JOIN webos_accounting.regional_local_statement l USING(id)
+      WHERE l.id IS NULL OR NOT webos_business.owns(l.business,who)) THEN
+        RAISE EXCEPTION 'Only an owner of each included company can issue this group report' USING ERRCODE='42501'; END IF;
+    SELECT min(starts),min(through) INTO begins,cutoff FROM webos_accounting.regional_local_statement WHERE id=ANY(local_ids);
+    IF EXISTS(SELECT FROM webos_accounting.regional_local_statement l WHERE l.id=ANY(local_ids)
+          AND (l.starts,l.through)<>(begins,cutoff)) OR
+       (SELECT count(DISTINCT business) FROM webos_accounting.regional_local_statement WHERE id=ANY(local_ids))<2 THEN
+        RAISE EXCEPTION 'Choose reports from at least two companies for the same reporting period' USING ERRCODE='WF409'; END IF;
+    IF EXISTS(SELECT FROM webos_accounting.regional_local_statement l
+            JOIN webos_exchange.file_revision r ON r.revision=l.accounting_revision
+            WHERE l.id=ANY(local_ids) GROUP BY r.owner_subject,r.item,l.accounting_book HAVING count(*)>1)
+       OR EXISTS(SELECT FROM webos_accounting.regional_local_statement l
+            JOIN webos_exchange.file_revision r ON r.revision=l.inventory_revision
+            WHERE l.id=ANY(local_ids) GROUP BY r.owner_subject,r.item HAVING count(*)>1) THEN
+        RAISE EXCEPTION 'A source book can appear only once in group totals' USING ERRCODE='WF409'; END IF;
+
+    FOR local_row IN SELECT l.* FROM webos_accounting.regional_local_statement l
+           WHERE l.id=ANY(local_ids) ORDER BY l.body->>'company',l.body->>'location',l.id LOOP
+        originals:=originals||jsonb_build_array(local_row.body);
+    END LOOP;
+    SELECT jsonb_agg(jsonb_build_object('business',c.business,'company',c.company,'ownershipSince',own.since)
+                   ORDER BY c.company,c.business) INTO ownership
+    FROM (SELECT DISTINCT l.business,l.body->>'company' AS company
+          FROM webos_accounting.regional_local_statement l WHERE l.id=ANY(local_ids)) c
+    LEFT JOIN LATERAL (SELECT o.since FROM webos_business.ownership o
+       WHERE (o.business,o.owner)=(c.business,who) AND (o.since AT TIME ZONE 'UTC')::date<=cutoff
+         AND (o.until_at IS NULL OR (o.until_at AT TIME ZONE 'UTC')::date>cutoff)
+       ORDER BY o.since DESC LIMIT 1) own ON true;
+    IF EXISTS(SELECT FROM jsonb_array_elements(ownership) x WHERE x->>'ownershipSince' IS NULL) THEN
+        RAISE EXCEPTION 'An ownership record is missing for the closing date' USING ERRCODE='WF409'; END IF;
+
+    SELECT array_agg(DISTINCT c.currency ORDER BY c.currency) INTO denominations
+    FROM webos_accounting.regional_local_statement l
+    CROSS JOIN LATERAL (VALUES (l.body#>>'{accounting,currency}'),(l.body#>>'{inventory,currency}')) c(currency)
+    WHERE l.id=ANY(local_ids) AND c.currency IS NOT NULL;
+    FOR rate IN SELECT * FROM webos_accounting.regional_rates(who) r WHERE id=ANY(rate_ids) ORDER BY id LOOP
+        base:=CASE denomination WHEN rate.base THEN rate.counter WHEN rate.counter THEN rate.base END;
+        IF base IS NULL OR NOT(base=ANY(denominations)) OR rate.observed>cutoff
+           OR EXISTS(SELECT FROM jsonb_array_elements(choices) x WHERE x->>'from'=base) THEN
+            RAISE EXCEPTION 'Select one approved closing rate per source currency' USING ERRCODE='WF409'; END IF;
+        choices:=choices||jsonb_build_array(to_jsonb(rate)||jsonb_build_object('quote',trim_scale(rate.quote)::text,'from',base,'to',denomination,
+             'operation',CASE WHEN rate.base=denomination THEN 'divide' ELSE 'multiply' END));
+    END LOOP;
+    IF jsonb_array_length(choices)<>cardinality(rate_ids) THEN
+        RAISE EXCEPTION 'A selected rate is unavailable to your account' USING ERRCODE='42501'; END IF;
+
+    FOREACH report_id IN ARRAY trade_ids LOOP
+        SELECT * INTO source FROM webos_accounting.intercompany_statement WHERE id=report_id;
+        SELECT * INTO trade_info FROM webos_accounting.intercompany_trade WHERE id=source.trade;
+        IF trade_info.id IS NULL OR trade_info.voided IS NOT NULL OR source.trade=ANY(treated_trades)
+           OR source.body->>'through'<>cutoff::text OR
+           NOT webos_accounting.intercompany_access(trade_info.seller,trade_info.buyer,who) THEN
+            RAISE EXCEPTION 'Select one accessible match for each trade at the closing date' USING ERRCODE='WF409'; END IF;
+        SELECT l.* INTO book FROM webos_accounting.regional_local_statement l
+             JOIN webos_exchange.revision_info r ON r.revision=l.accounting_revision
+             WHERE (l.business,r.token,l.accounting_book,l.body#>>'{accounting,currency}')=
+                (trade_info.seller,source.body#>>'{sellerBook,revision}',source.body#>>'{sellerBook,member_book}','XCC')
+             AND l.id=ANY(local_ids);
+        IF book.id IS NULL OR NOT EXISTS(SELECT FROM webos_accounting.regional_local_statement l
+            JOIN webos_exchange.revision_info r ON r.revision=l.accounting_revision
+            WHERE (l.business,r.token,l.accounting_book,l.body#>>'{accounting,currency}')=
+                (trade_info.buyer,source.body#>>'{buyerBook,revision}',source.body#>>'{buyerBook,member_book}','XCC')
+              AND l.id=ANY(local_ids)) THEN
+            RAISE EXCEPTION 'Include the exact two book revisions from the selected match' USING ERRCODE='WF409'; END IF;
+        treated_trades:=array_append(treated_trades,source.trade);
+        left_open:=(source.body#>>'{minorUnits,receivable}')::numeric;
+        right_open:=(source.body#>>'{minorUnits,payable}')::numeric;
+        treasury_fee:=(SELECT coalesce(sum((p.value#>>'{buyerJournal,lines,expense}')::numeric),0)
+            FROM jsonb_array_elements(source.body->'settlements') p
+            WHERE webos_accounting.forecast_day(p.value#>>'{buyerJournal,date}') BETWEEN begins AND cutoff);
+        sales:=0;
+        cost_journal:=NULL;
+        verified_cost:=false;
+        IF webos_accounting.forecast_day(source.body#>>'{sellerJournal,date}') BETWEEN begins AND cutoff THEN
+            SELECT b.book INTO STRICT inventory_book FROM webos_exchange.file_revision r
+              JOIN webos_accounting.snapshot s ON (s.owner_subject,s.item,s.ordinal)=(r.owner_subject,r.item,r.ordinal)
+              JOIN webos_accounting.book b USING(snapshot)
+              WHERE r.revision=book.accounting_revision AND b.local_id=book.accounting_book;
+            SELECT count(*) INTO cost_rows FROM webos_accounting.record r
+               WHERE (r.book,r.collection,r.fields->>'num',r.fields->>'type')=
+                 (inventory_book,'txns','Stock '||trade_info.number,'journal')
+                 AND r.fields->>'deletedAt' IS NULL AND r.fields->'voided' IS DISTINCT FROM 'true'::jsonb
+                 AND webos_accounting.forecast_day(r.fields->>'date') BETWEEN begins AND cutoff;
+            IF cost_rows=1 AND source.body#>'{sellerJournal,lines}'=
+                jsonb_build_object('ar',trade_info.face,'income',-trade_info.face)
+                AND source.body#>'{buyerJournal,lines}'=
+                    jsonb_build_object('ap',-trade_info.face,'otherCurrentAsset',trade_info.face) THEN
+                cost_journal:=webos_accounting.intercompany_journal(inventory_book,'Stock '||trade_info.number,cutoff);
+                verified_cost:=cost_journal->'lines'=
+                    jsonb_build_object('cogs',trade_info.face,'otherCurrentAsset',-trade_info.face);
+            END IF;
+            IF verified_cost THEN sales:=trade_info.face; ELSE performance_pending:=true; END IF;
+        END IF;
+        eliminations:=eliminations||jsonb_build_array(jsonb_build_object('id',source.id,'trade',source.trade,
+           'invoice',trade_info.number,'seller',source.body->>'seller','buyer',source.body->>'buyer','currency','XCC',
+           'receivable',left_open::text,'payable',right_open::text,'revenue',sales::text,'costOfSales',sales::text,
+           'externalFee',treasury_fee::text,'atCarryingCost',verified_cost,'costJournal',cost_journal,
+           'performancePending',webos_accounting.forecast_day(source.body#>>'{sellerJournal,date}') BETWEEN begins AND cutoff
+                AND NOT verified_cost));
+    END LOOP;
+
+    IF EXISTS(SELECT FROM webos_accounting.intercompany_statement s
+        JOIN webos_accounting.intercompany_trade t ON t.id=s.trade AND t.voided IS NULL
+        JOIN webos_accounting.regional_local_statement seller ON seller.business=t.seller AND seller.id=ANY(local_ids)
+        JOIN webos_exchange.revision_info sr ON (sr.revision,sr.token)=(seller.accounting_revision,s.body#>>'{sellerBook,revision}')
+        JOIN webos_accounting.regional_local_statement buyer ON buyer.business=t.buyer AND buyer.id=ANY(local_ids)
+        JOIN webos_exchange.revision_info br ON (br.revision,br.token)=(buyer.accounting_revision,s.body#>>'{buyerBook,revision}')
+        WHERE s.body->>'through'=cutoff::text AND
+             (seller.accounting_book,buyer.accounting_book)=(s.body#>>'{sellerBook,member_book}',s.body#>>'{buyerBook,member_book}')
+             AND NOT (t.id=ANY(treated_trades))) THEN
+        RAISE EXCEPTION 'Include the saved trade match for the selected reciprocal books' USING ERRCODE='WF409'; END IF;
+
+    FOREACH base IN ARRAY denominations LOOP
+        WITH amounts AS (
+            SELECT cell.key AS metric,cell.value::numeric AS amount
+            FROM webos_accounting.regional_local_statement l CROSS JOIN LATERAL jsonb_each_text(l.body#>'{accounting,amounts}') cell
+            WHERE l.id=ANY(local_ids) AND l.body#>>'{accounting,currency}'=base
+            UNION ALL
+            SELECT 'inventoryStockValue',(l.body#>>'{inventory,stockValue}')::numeric
+            FROM webos_accounting.regional_local_statement l
+            WHERE l.id=ANY(local_ids) AND l.body#>>'{inventory,currency}'=base
+            UNION ALL
+            SELECT cell.key,-(el.value->>cell.key)::numeric
+            FROM jsonb_array_elements(eliminations) el CROSS JOIN (VALUES ('receivable'),('payable'),('revenue'),('costOfSales')) cell(key)
+            WHERE el.value->>'currency'=base
+        )
+        SELECT jsonb_object_agg(metric,amount::text) INTO native_rows FROM
+          (SELECT metric,sum(amount) AS amount FROM amounts GROUP BY metric) total;
+        SELECT x INTO currency_block FROM jsonb_array_elements(choices) x WHERE x->>'from'=base;
+        factor:=CASE WHEN base=denomination THEN 1 WHEN currency_block->>'operation'='multiply' THEN
+                                            (currency_block->>'quote')::numeric END;
+        groups:=groups||jsonb_build_array(jsonb_build_object('currency',base,'amounts',native_rows,
+                            'untranslated',base<>denomination AND currency_block IS NULL));
+        IF factor IS NOT NULL OR currency_block IS NOT NULL THEN
+            SELECT jsonb_object_agg(k,amount::text) INTO translated
+            FROM (
+                SELECT k,sum(amount) AS amount FROM (
+                    SELECT key AS k,round(CASE WHEN factor IS NOT NULL THEN value::numeric*factor
+                                             ELSE value::numeric/(currency_block->>'quote')::numeric END) AS amount
+                    FROM jsonb_each_text(native_rows)
+                    UNION ALL SELECT key,value::numeric FROM jsonb_each_text(translated)
+                ) combined GROUP BY k
+            ) totals;
+        END IF;
+    END LOOP;
+
+    body:=jsonb_build_object('id',wanted,'title',caption,'starts',begins,'through',cutoff,
+        'issuedAt',statement_timestamp(),'currency',denomination,'request',requested,'ownership',ownership,
+        'locations',originals,'rates',choices,'eliminations',eliminations,'performancePending',performance_pending,
+        'native',groups,'translated',translated);
+    INSERT INTO webos_accounting.regional_group_statement(id,issued_by,body) VALUES(wanted,who,body);
+    INSERT INTO webos_accounting.regional_group_local SELECT wanted,id FROM unnest(local_ids) id;
+    INSERT INTO webos_accounting.regional_group_rate SELECT wanted,id FROM unnest(rate_ids) id;
+    INSERT INTO webos_accounting.regional_group_trade SELECT wanted,id FROM unnest(trade_ids) id;
+    RETURN body;
+END $$;
+
+REVOKE ALL ON FUNCTION webos_accounting.regional_book_totals(bigint,date,date),
+    webos_accounting.regional_inventory(webos_files.current_app_project),webos_accounting.regional_local_open(uuid),
+    webos_accounting.regional_group_access(uuid,text),webos_accounting.regional_group_open(uuid),webos_accounting.regional_rates(text),
+    webos_accounting.regional_dashboard(),webos_accounting.regional_options(uuid,uuid),
+    webos_accounting.regional_issue_local(uuid,uuid,uuid,text,date,date,jsonb,jsonb),
+    webos_accounting.regional_issue_group(uuid,text,text,uuid[],uuid[],uuid[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_accounting.regional_local_open(uuid),webos_accounting.regional_group_open(uuid),
+    webos_accounting.regional_dashboard(),webos_accounting.regional_options(uuid,uuid),
+    webos_accounting.regional_issue_local(uuid,uuid,uuid,text,date,date,jsonb,jsonb),
+    webos_accounting.regional_issue_group(uuid,text,text,uuid[],uuid[],uuid[]) TO webos_live_files;
+
+COMMIT;
