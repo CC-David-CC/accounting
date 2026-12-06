@@ -62,6 +62,8 @@ export function mount(host) {
       installRegionalConsolidation(studio,context,controller.signal);
       const {installOwnerPackets} = await import('./owner-packets.mjs');
       installOwnerPackets(studio,context,controller.signal);
+      const {installRefundCases}=await import('./refund-cases.mjs');
+      installRefundCases(studio,context,controller.signal,'accounting');
       const {installTeamProjects} = await import('./team-projects.mjs');
       await installTeamProjects(studio,context,controller.signal,manifest);
     }).catch(error => {
